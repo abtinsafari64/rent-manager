@@ -20,7 +20,7 @@ const DEFAULT_DB = () => ({
   entries: [],
   reminders: [],
   payments: [],
-  settings: { owner: '', remindDays: 3, notify: true, lastNotify: '', charge: null }
+  settings: { owner: '', remindDays: 3, notify: true, lastNotify: '', charge: null, msgTemplate: null }
 });
 
 let db = DEFAULT_DB();
@@ -174,20 +174,31 @@ function alerts() {
   }
   const custom = db.reminders.filter((r) => !r.done && J.diff(today(), r.date) <= 0)
     .sort((a, b) => J.diff(b.date, a.date));
-  return { overdue, soon, leases, custom };
+  return { overdue, soon, leases, custom, overdueG: groupByTenant(overdue), soonG: groupByTenant(soon) };
 }
-const alertCount = () => { const a = alerts(); return a.overdue.length + a.soon.length + a.leases.length + a.custom.length; };
+// تجمیع سررسیدها: یک ردیف برای هر مستاجر
+function groupByTenant(list) {
+  const map = new Map();
+  list.forEach((e) => {
+    if (!map.has(e.tenantId)) map.set(e.tenantId, { tenantId: e.tenantId, tenant: tenantById(e.tenantId), items: [], total: 0, due: e.due });
+    const g = map.get(e.tenantId);
+    g.items.push(e); g.total += rem(e);
+    if (J.diff(e.due, g.due) > 0) g.due = e.due;
+  });
+  return [...map.values()].sort((a, b) => J.diff(b.due, a.due));
+}
+const alertCount = () => { const a = alerts(); return a.overdueG.length + a.soonG.length + a.leases.length + a.custom.length; };
 
 /* ---------- نوتیفیکیشن ---------- */
 function checkNotifications(force = false) {
   if (!db.settings.notify && !force) return;
   const a = alerts();
-  const total = a.overdue.length + a.soon.length + a.leases.length + a.custom.length;
+  const total = a.overdueG.length + a.soonG.length + a.leases.length + a.custom.length;
   if (total === 0) { if (force) toast('فعلاً موردی برای یادآوری نیست'); return; }
   if (!force && db.settings.lastNotify === today()) return;
   const parts = [];
-  if (a.overdue.length) parts.push(`${toFa(a.overdue.length)} مورد معوق`);
-  if (a.soon.length) parts.push(`${toFa(a.soon.length)} سررسید نزدیک`);
+  if (a.overdue.length) parts.push(`${toFa(a.overdueG.length)} مستاجر دارای بدهی معوق`);
+  if (a.soon.length) parts.push(`${toFa(a.soonG.length)} مستاجر با سررسید نزدیک`);
   if (a.leases.length) parts.push(`${toFa(a.leases.length)} قرارداد در حال اتمام`);
   if (a.custom.length) parts.push(`${toFa(a.custom.length)} یادآوری شخصی`);
   try {
@@ -275,17 +286,17 @@ const pageHead = (title, sub, actions = '') => `<div class="page-head"><div><h1>
 const emptyBox = (t, s) => `<div class="empty"><b>${t}</b>${s}</div>`;
 
 /* ---------- داشبورد ---------- */
-function entryItem(e, withPay = true) {
-  const t = tenantById(e.tenantId);
-  const d = J.diff(today(), e.due);
-  const when = e.paid ? `پرداخت: ${fd(e.paidDate)}` : d < 0 ? `${toFa(-d)} روز تأخیر` : d === 0 ? 'امروز سررسید است' : `${toFa(d)} روز دیگر`;
-  return `<div class="list-item">
+function tenantDueItem(g, kind) {
+  const t = g.tenant;
+  const d = J.diff(today(), g.due);
+  const when = d < 0 ? `${toFa(-d)} روز تأخیر` : d === 0 ? 'امروز سررسید است' : `${toFa(d)} روز دیگر`;
+  const label = kind === 'overdue' ? 'قدیمی‌ترین سررسید' : 'نزدیک‌ترین سررسید';
+  return `<div class="list-item clickable" data-action="viewTenant" data-id="${g.tenantId}" title="باز کردن پرونده">
     <div class="avatar">${esc((t?.name || '؟').trim()[0] || '؟')}</div>
     <div class="li-main"><div class="li-title">${tenantLabel(t)}</div>
-      <div class="li-sub">${esc(e.title)} • سررسید ${fd(e.due)} • ${when}</div></div>
-    <div class="li-amount">${money(rem(e) || e.amount)} <span class="hint">تومان${e.paidAmount && !e.paid ? ' (مانده)' : ''}</span></div>
-    ${pill(e)}
-    ${withPay && !e.paid ? `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت شد</button>` : ''}
+      <div class="li-sub">${toFa(g.items.length)} مورد • ${label} ${fd(g.due)} • ${when}</div></div>
+    <div class="li-amount">${money(g.total)} <span class="hint">تومان</span></div>
+    <span class="pill ${kind === 'overdue' ? 'overdue' : 'soon'}">${kind === 'overdue' ? STATUS_LABEL.overdue : STATUS_LABEL.soon}</span>
   </div>`;
 }
 
@@ -299,7 +310,7 @@ function viewDashboard() {
   const received = db.payments.filter((p) => (p.date || '').startsWith(prefix)).reduce((s, p) => s + p.amount, 0)
     + db.entries.filter((e) => e.paid && (e.paidDate || '').startsWith(prefix)).reduce((s, e) => s + Math.max(0, e.amount - (e.paidAmount || 0)), 0);
 
-  const upcoming = a.soon;
+  const upcoming = a.soonG;
   const leaseHtml = a.leases.map((l) => `<div class="alert-strip ${l.days < 0 ? 'red' : 'amber'}">
       ${icon('calendar')}<div><b>${esc(l.tenant.name)}</b> — ${l.days < 0 ? `قرارداد ${toFa(-l.days)} روز پیش به پایان رسیده` : l.days === 0 ? 'قرارداد امروز تمام می‌شود' : `قرارداد ${toFa(l.days)} روز دیگر تمام می‌شود`} (${fd(l.tenant.end)})</div></div>`).join('');
 
@@ -313,7 +324,7 @@ function viewDashboard() {
       <div class="value">${toFa(active.length)}<span class="unit">نفر</span></div></div>
     <div class="card stat"><div class="ico amber">${icon('wallet')}</div><div class="label">مجموع مطالبات</div>
       <div class="value">${money(sum(unpaid))}<span class="unit">تومان</span></div></div>
-    <div class="card stat"><div class="ico red">${icon('alert')}</div><div class="label">مطالبات معوق (${toFa(a.overdue.length)} مورد)</div>
+    <div class="card stat"><div class="ico red">${icon('alert')}</div><div class="label">مطالبات معوق (${toFa(a.overdueG.length)} مستاجر)</div>
       <div class="value" style="color:var(--danger)">${money(sum(a.overdue))}<span class="unit">تومان</span></div></div>
     <div class="card stat"><div class="ico green">${icon('check')}</div><div class="label">دریافتی این ماه</div>
       <div class="value" style="color:var(--ok)">${money(received)}<span class="unit">تومان</span></div></div>
@@ -321,9 +332,9 @@ function viewDashboard() {
   ${leaseHtml}
   <div class="grid g2" style="margin-top:8px">
     <div class="card"><h3>${icon('alert').replace('<svg', '<svg style="width:20px;color:var(--danger)"')} پرداخت‌های معوق</h3>
-      <div class="list">${a.overdue.length ? a.overdue.slice(0, 6).map((e) => entryItem(e)).join('') : emptyBox('همه‌چیز به‌روز است', 'هیچ پرداخت معوقی وجود ندارد.')}</div></div>
+      <div class="list">${a.overdueG.length ? a.overdueG.slice(0, 8).map((g) => tenantDueItem(g, 'overdue')).join('') : emptyBox('همه‌چیز به‌روز است', 'هیچ پرداخت معوقی وجود ندارد.')}</div></div>
     <div class="card"><h3>${icon('clock').replace('<svg', '<svg style="width:20px;color:#b45309"')} سررسیدهای نزدیک (${toFa(db.settings.remindDays)} روز آینده)</h3>
-      <div class="list">${upcoming.length ? upcoming.slice(0, 6).map((e) => entryItem(e)).join('') : emptyBox('موردی نیست', 'سررسید نزدیکی ثبت نشده است.')}</div></div>
+      <div class="list">${upcoming.length ? upcoming.slice(0, 8).map((g) => tenantDueItem(g, 'soon')).join('') : emptyBox('موردی نیست', 'سررسید نزدیکی ثبت نشده است.')}</div></div>
   </div>
   ${db.tenants.length === 0 ? `<div class="card" style="margin-top:18px;text-align:center">
     <h3 style="justify-content:center">خوش آمدید 👋</h3>
@@ -407,15 +418,14 @@ function tenantDetail(id) {
     if (r.kind === 'debt') {
       const e = entryMap[r.id];
       desc = `<b>${esc(e.title)}</b> ${pill(e)}<div class="hint">${TYPES[e.type] || ''}${e.note ? ' • ' + esc(e.note) : ''}${e.paidAmount && !e.paid ? ` • مانده‌ی این بدهی: ${money(rem(e))}` : ''}</div>`;
-      actions = `${e.paid ? `<button class="btn sm ghost" data-action="unpay" data-id="${e.id}">لغو دریافت</button>` : `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت کامل</button>`}
-        <button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${e.id}">${icon('edit')}</button>
+      actions = `<button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${e.id}">${icon('edit')}</button>
         <button class="icon-btn" title="حذف" data-action="delEntry" data-id="${e.id}">${icon('trash')}</button>`;
     } else if (r.kind === 'payment') {
       desc = `<b>پرداخت</b><div class="hint">${esc(r.note || '—')}${r.left ? ` • ${money(r.left)} تومان پیش‌پرداخت` : ''}</div>`;
       actions = `<button class="icon-btn" title="حذف پرداخت" data-action="delPayment" data-id="${r.id}">${icon('trash')}</button>`;
     } else {
       desc = `<b>دریافت: ${esc(r.title)}</b><div class="hint">دریافت کامل</div>`;
-      actions = `<button class="btn sm ghost" data-action="unpay" data-id="${r.id}">لغو دریافت</button>`;
+      actions = `<button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${r.id}">${icon('edit')}</button>`;
     }
     return `<tr><td>${fd(r.date)}</td><td>${desc}</td>
       <td class="debit">${r.debit ? money(r.debit) : ''}</td><td class="credit">${r.credit ? money(r.credit) : ''}</td>
@@ -465,7 +475,6 @@ function viewEntries() {
     return `<tr><td>${tenantLabel(t)}</td><td><b>${esc(e.title)}</b><div class="hint">${TYPES[e.type] || ''}</div></td>
       <td>${fd(e.due)}</td><td class="num"><b>${money(e.amount)}</b>${e.paidAmount && !e.paid ? `<div class="hint">مانده: ${money(rem(e))}</div>` : ''}</td><td>${pill(e)}</td>
       <td><div class="row-actions">
-        ${e.paid ? `<button class="btn sm ghost" data-action="unpay" data-id="${e.id}">لغو دریافت</button>` : `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت کامل</button>`}
         <button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${e.id}">${icon('edit')}</button>
         <button class="icon-btn" title="حذف" data-action="delEntry" data-id="${e.id}">${icon('trash')}</button></div></td></tr>`;
   }).join('');
@@ -682,26 +691,67 @@ function generateForm() {
 }
 
 /* ---------- پیام و صورتحساب ---------- */
-function reminderText(t) {
+const DEFAULT_MSG = 'سلام {نام} عزیز 🌿\nیادآوری پرداخت{واحد}:\n{فهرست}\n\nمانده قابل پرداخت: {مبلغ} تومان\nلطفاً در اولین فرصت پرداخت فرمایید. با تشکر\n{مالک}';
+function msgParts(t) {
   const list = unpaidOf(t.id).sort(sortEntries);
   const total = list.reduce((s, e) => s + rem(e), 0);
-  const lines = list.map((e, i) => `${toFa(i + 1)}) ${e.title} — ${money(rem(e))} تومان (سررسید ${toFa(e.due)})`);
-  return `سلام ${t.name} عزیز 🌿\nیادآوری پرداخت${t.unit ? ' واحد ' + t.unit : ''}:\n${lines.join('\n')}\n\nمانده قابل پرداخت: ${money(total)} تومان\nلطفاً در اولین فرصت پرداخت فرمایید. با تشکر${db.settings.owner ? '\n' + db.settings.owner : ''}`;
+  return {
+    name: t.name,
+    unit: t.unit ? ' واحد ' + t.unit : '',
+    list: list.map((e, i) => `${toFa(i + 1)}) ${e.title} — ${money(rem(e))} تومان (سررسید ${toFa(e.due)})`).join('\n'),
+    total: money(total),
+    owner: db.settings.owner || ''
+  };
 }
+function fillTemplate(tpl, p) {
+  const map = { 'نام': p.name, 'واحد': p.unit, 'فهرست': p.list, 'مبلغ': p.total, 'مالک': p.owner };
+  return tpl.replace(/\{(نام|واحد|فهرست|مبلغ|مالک)\}/g, (_, k) => map[k]).replace(/\s+$/, '');
+}
+// متن ویرایش‌شده را دوباره به قالب (با جاگذارها) تبدیل می‌کند؛ اگر فهرست دست‌خورده باشد null برمی‌گرداند
+function toTemplate(text, p) {
+  if (!p.list || !text.includes(p.list)) return null;
+  const T = { list: '\uE000', unit: '\uE001', name: '\uE002', owner: '\uE003', total: '\uE004' };
+  let r = text.split(p.list).join(T.list);
+  if (p.unit) r = r.split(p.unit).join(T.unit);
+  if (p.name && p.name.length >= 2) r = r.split(p.name).join(T.name);
+  if (p.owner) r = r.split(p.owner).join(T.owner);
+  if (p.total) r = r.split(p.total).join(T.total);
+  return r.split(T.list).join('{فهرست}').split(T.unit).join('{واحد}').split(T.name).join('{نام}')
+    .split(T.owner).join('{مالک}').split(T.total).join('{مبلغ}');
+}
+function reminderText(t) { return fillTemplate(db.settings.msgTemplate || DEFAULT_MSG, msgParts(t)); }
 function remindModal(id) {
   const t = tenantById(id);
   const phone = digits(t.phone);
   const wa = phone ? (phone.startsWith('0') ? '98' + phone.slice(1) : phone) : '';
   const m = openModal('پیام یادآوری برای ' + esc(t.name), `
-    <div class="field"><label>متن پیام (قابل ویرایش)</label><textarea id="msg" style="min-height:220px">${esc(reminderText(t))}</textarea></div>
+    <div class="field"><label>متن پیام (قابل ویرایش)</label><textarea id="msg" style="min-height:220px">${esc(reminderText(t))}</textarea>
+      <div class="hint" id="msgStat">هر تغییری که در متن بدهید برای پیام‌های بعدیِ همه‌ی مستاجران هم ذخیره می‌شود.</div></div>
     <div class="form-actions">
       <button class="btn" id="mCopy">کپی متن</button>
       <button class="btn ghost" id="mWa" ${wa ? '' : 'disabled'}>ارسال در واتساپ</button>
       <button class="btn ghost" id="mTg">ارسال در تلگرام</button>
+      <button class="btn ghost" id="mReset">بازگشت به متن پیش‌فرض</button>
       <button class="btn ghost" data-action="cancelForm">بازگشت</button></div>`);
-  $('#mCopy', m).onclick = async () => { await window.api.copy($('#msg', m).value); toast('متن کپی شد'); };
-  $('#mWa', m).onclick = () => window.api.openExternal(`https://wa.me/${wa}?text=${encodeURIComponent($('#msg', m).value)}`);
-  $('#mTg', m).onclick = () => window.api.openExternal(`https://t.me/share/url?url=%20&text=${encodeURIComponent($('#msg', m).value)}`);
+  const ta = $('#msg', m), stat = $('#msgStat', m);
+  let timer;
+  ta.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const tpl = toTemplate(ta.value, msgParts(t));
+      if (tpl === null) { stat.textContent = 'فهرست بدهی‌ها را تغییر داده‌اید؛ این تغییر فقط برای همین پیام است.'; return; }
+      db.settings.msgTemplate = tpl === DEFAULT_MSG ? null : tpl;
+      save(); stat.textContent = '✓ ذخیره شد برای پیام‌های بعدی';
+    }, 400);
+  });
+  $('#mReset', m).onclick = () => {
+    clearTimeout(timer);
+    db.settings.msgTemplate = null; save();
+    ta.value = reminderText(t); stat.textContent = 'متن پیش‌فرض برگردانده شد.';
+  };
+  $('#mCopy', m).onclick = async () => { await window.api.copy(ta.value); toast('متن کپی شد'); };
+  $('#mWa', m).onclick = () => window.api.openExternal(`https://wa.me/${wa}?text=${encodeURIComponent(ta.value)}`);
+  $('#mTg', m).onclick = () => window.api.openExternal(`https://t.me/share/url?url=%20&text=${encodeURIComponent(ta.value)}`);
 }
 // دفتر حساب یک مستاجر: بدهی‌ها و پرداخت‌ها به ترتیب تاریخ، همراه با مانده‌ی جاری
 function ledgerOf(id) {
@@ -754,10 +804,10 @@ function viewReminders() {
   return pageHead('یادآوری‌ها', 'موارد نیازمند اقدام و یادآوری‌های شخصی شما') + `
   <div class="grid g2">
     <div>
-      <div class="card mb"><h3>${icon('alert').replace('<svg', '<svg style="width:20px;color:var(--danger)"')} معوق (${toFa(a.overdue.length)})</h3>
-        <div class="list">${a.overdue.length ? a.overdue.map((e) => entryItem(e)).join('') : emptyBox('معوقه‌ای نیست', '')}</div></div>
-      <div class="card"><h3>${icon('clock').replace('<svg', '<svg style="width:20px;color:#b45309"')} سررسید نزدیک (${toFa(a.soon.length)})</h3>
-        <div class="list">${a.soon.length ? a.soon.map((e) => entryItem(e)).join('') : emptyBox('موردی نیست', '')}</div></div>
+      <div class="card mb"><h3>${icon('alert').replace('<svg', '<svg style="width:20px;color:var(--danger)"')} معوق (${toFa(a.overdueG.length)} مستاجر)</h3>
+        <div class="list">${a.overdueG.length ? a.overdueG.map((g) => tenantDueItem(g, 'overdue')).join('') : emptyBox('معوقه‌ای نیست', '')}</div></div>
+      <div class="card"><h3>${icon('clock').replace('<svg', '<svg style="width:20px;color:#b45309"')} سررسید نزدیک (${toFa(a.soonG.length)} مستاجر)</h3>
+        <div class="list">${a.soonG.length ? a.soonG.map((g) => tenantDueItem(g, 'soon')).join('') : emptyBox('موردی نیست', '')}</div></div>
     </div>
     <div>
       ${leaseRows ? `<div class="card mb"><h3>${icon('calendar').replace('<svg', '<svg style="width:20px"')} قراردادها</h3>${leaseRows}</div>` : ''}

@@ -285,3 +285,6 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
 .ledger td:nth-child(5) { white-space: nowrap; }
 .ledger tfoot td { font-weight: 700; background: #f6f9fa; border-top: 2px solid var(--line); }
 .ledger th { background: #f3f7f8; }
+
+.list-item.clickable { cursor: pointer; }
+.list-item.clickable:hover { background: var(--primary-50, #f0fdfa); }
