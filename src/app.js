@@ -371,10 +371,10 @@ function viewTenants() {
 }
 
 function tenantForm(id) {
-  const t = id ? tenantById(id) : { role: 'tenant', name: '', unit: '', phone: '', rent: 0, charge: 0, deposit: 0, dueDay: 1, start: today(), end: '', notes: '', active: true };
+  const t = id ? tenantById(id) : { role: 'tenant', name: '', unit: '', phone: '', rent: 0, charge: 0, deposit: 0, dueDay: 1, start: today(), end: (() => { const [y, m, d] = J.parse(today()); return J.clampDate(y + 1, m, d); })(), notes: '', active: true };
   const m = openModal(id ? 'ویرایش ساکن' : 'ساکن جدید', `<form id="f">
     <div class="form-grid">
-      <div class="field"><label>نام و نام خانوادگی *</label><input type="text" name="name" value="${esc(t.name)}" required></div>
+      <div class="field"><label>نام و نام خانوادگی</label><input type="text" name="name" value="${esc(t.name)}" placeholder="برای واحد خالی می‌توانید خالی بگذارید"></div>
       <div class="field"><label>نوع ساکن</label><select name="role"><option value="tenant" ${t.role !== 'owner' ? 'selected' : ''}>مستاجر (اجاره + شارژ + قبوض)</option><option value="owner" ${t.role === 'owner' ? 'selected' : ''}>مالک (فقط شارژ و قبوض، بدون اجاره)</option></select></div>
       <div class="field"><label>شماره واحد / پلاک</label><input type="text" name="unit" value="${esc(t.unit)}"></div>
       <div class="field"><label>شماره تماس</label><input type="text" name="phone" value="${esc(t.phone)}" inputmode="tel"></div>
@@ -384,17 +384,36 @@ function tenantForm(id) {
       <div class="field"><label>مبلغ ودیعه / رهن (تومان)</label><input type="text" class="money" name="deposit" value="${t.deposit ? money(t.deposit) : ''}" inputmode="numeric"></div>
       <div class="field"><label>وضعیت</label><label class="check" style="margin-top:8px"><input type="checkbox" name="active" ${t.active ? 'checked' : ''}> ساکن فعال است (واحد خالی نیست)</label></div>
       <div class="field"><label>شروع قرارداد</label>${dateInput('start', t.start)}</div>
-      <div class="field"><label>پایان قرارداد (اختیاری)</label>${dateInput('end', t.end)}</div>
+      <div class="field"><label>پایان قرارداد (پیش‌فرض: یک سال بعد از شروع، قابل ویرایش)</label>${dateInput('end', t.end)}</div>
       <div class="field full"><label>یادداشت</label><textarea name="notes">${esc(t.notes)}</textarea></div>
     </div>
     <div class="form-actions"><button class="btn" type="submit">ذخیره</button><button class="btn ghost" type="button" data-action="cancelForm">انصراف</button></div></form>`);
+  {
+    const ff = $('#f', m);
+    const sw = ff.querySelector('[data-date="start"]'), ew = ff.querySelector('[data-date="end"]');
+    let endAuto = !id || !t.end;
+    ew.addEventListener('input', () => { if (!ew.dataset.auto) endAuto = false; delete ew.dataset.auto; });
+    ew.addEventListener('change', () => { if (!ew.dataset.auto) endAuto = false; delete ew.dataset.auto; });
+    const onStart = () => {
+      if (!endAuto) return;
+      const sd = readDate(ff, 'start', false);
+      if (!sd) return;
+      const [y, mo, d] = J.parse(sd);
+      const e = J.parse(J.clampDate(y + 1, mo, d));
+      ew.dataset.auto = '1';
+      ew.querySelector('.dy').value = e[0]; ew.querySelector('.dm').value = e[1]; ew.querySelector('.dd').value = e[2];
+      delete ew.dataset.auto;
+    };
+    sw.addEventListener('input', onStart); sw.addEventListener('change', onStart);
+  }
   const syncRole = () => { $('#rentField', m).style.display = $('#f', m).role.value === 'owner' ? 'none' : ''; };
   $('#f', m).role.addEventListener('change', syncRole); syncRole();
   $('#f', m).addEventListener('submit', (ev) => {
     ev.preventDefault();
     const f = ev.target;
-    const name = f.elements['name'].value.trim();
-    if (!name) return toast('نام مستاجر را وارد کنید', 'err');
+    let name = f.elements['name'].value.trim();
+    if (!name && !f.active.checked && f.unit.value.trim()) name = 'واحد خالی';
+    if (!name) return toast('نام را وارد کنید (برای واحد خالی، تیک «ساکن فعال است» را بردارید و شماره واحد بنویسید)', 'err');
     const start = readDate(f, 'start', false);
     const end = readDate(f, 'end', false);
     if (start === undefined || end === undefined) return toast('تاریخ قرارداد معتبر نیست', 'err');
@@ -674,19 +693,33 @@ function generateForm() {
     <div class="form-grid">
       <div class="field"><label>سال</label><input type="number" name="y" value="${cy}" min="1300" max="1600"></div>
       <div class="field"><label>ماه</label><select name="m">${J.months.map((n, i) => `<option value="${i + 1}" ${i + 1 === cm ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+      <div class="field full"><label>تاریخ سررسید</label>
+        <select name="dueMode"><option value="each">طبق روز سررسید هر ساکن (در پرونده‌اش)</option><option value="fixed">یک تاریخ مشخص برای همه</option></select></div>
+      <div class="field full" id="dueFixed" style="display:none"><label>تاریخ سررسید همه</label>${dateInput('due', J.clampDate(cy, cm, 1))}</div>
       <div class="field full"><label>شارژ ماهانه‌ی هر واحد (تومان)</label><input type="text" class="money" name="charge" value="${chargeOf() ? money(chargeOf()) : ''}" inputmode="numeric"></div>
     </div>
     <div class="form-actions"><button class="btn" type="submit">صدور</button><button class="btn ghost" type="button" data-action="cancelForm">انصراف</button></div></form>`);
-  $('#f', m).addEventListener('submit', (ev) => {
+  const ff = $('#f', m);
+  ff.dueMode.addEventListener('change', () => { $('#dueFixed', m).style.display = ff.dueMode.value === 'fixed' ? '' : 'none'; });
+  const syncDue = () => {
+    if (ff.dueMode.value !== 'fixed') return;
+    const w = ff.querySelector('[data-date="due"]'); const y = parseInt(ff.y.value, 10), mo = parseInt(ff.m.value, 10);
+    if (y >= 1300 && y <= 1600) { w.querySelector('.dy').value = y; w.querySelector('.dm').value = mo; }
+  };
+  ff.y.addEventListener('input', syncDue); ff.m.addEventListener('change', syncDue);
+  ff.dueMode.addEventListener('change', syncDue);
+  ff.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const f = ev.target;
     const y = parseInt(f.y.value, 10), mo = parseInt(f.m.value, 10);
     if (!(y >= 1300 && y <= 1600)) return toast('سال معتبر نیست', 'err');
+    const fixedDue = f.dueMode.value === 'fixed' ? readDate(f, 'due') : null;
+    if (f.dueMode.value === 'fixed' && !fixedDue) return toast('تاریخ سررسید معتبر نیست', 'err');
     db.settings.charge = parseNum(f.elements['charge'].value);
     const period = `${y}/${J.pad(mo)}`;
     let n = 0;
     for (const t of active) {
-      const due = J.clampDate(y, mo, t.dueDay || 1);
+      const due = fixedDue || J.clampDate(y, mo, t.dueDay || 1);
       const make = (type, amount) => {
         if (!amount) return;
         if (db.entries.some((e) => e.tenantId === t.id && e.type === type && e.period === period)) return;
@@ -818,14 +851,22 @@ function printModal(title, html) {
 const unitKey = (t) => { const n = parseInt(digits(t.unit || ''), 10); return isNaN(n) ? 1e9 : n; };
 const roleLabel = (t) => (t.role === 'owner' ? 'مالک' : 'مستاجر');
 function residentsReport() {
-  const list = db.tenants.filter((t) => t.active).sort((a, b) => unitKey(a) - unitKey(b) || a.name.localeCompare(b.name, 'fa'));
-  const rows = list.map((t, i) => {
+  const occupied = new Set(db.tenants.filter((t) => t.active && t.unit).map((t) => digits(t.unit)));
+  // واحد خالی: ساکن تخلیه‌شده‌ای که هنوز کسی در آن واحد نیست (هر واحد یک بار)
+  const seen = new Set();
+  const vacant = db.tenants.filter((t) => !t.active && t.unit && !occupied.has(digits(t.unit)))
+    .sort((a, b) => (b.end || '').localeCompare(a.end || '')).filter((t) => { const k = digits(t.unit); if (seen.has(k)) return false; seen.add(k); return true; });
+  const list = [...db.tenants.filter((t) => t.active).map((t) => ({ t, vac: false })), ...vacant.map((t) => ({ t, vac: true }))]
+    .sort((a, b) => unitKey(a.t) - unitKey(b.t) || a.t.name.localeCompare(b.t.name, 'fa'));
+  const rows = list.map(({ t, vac }, i) => {
+    if (vac) return `<tr><td>${toFa(i + 1)}</td><td>${esc(t.unit)}</td><td><i>خالی</i></td><td>—</td><td>—</td><td>—</td><td>${ledgerOf(t.id).balance ? '<b>' + balText(ledgerOf(t.id).balance) + '</b> <span class="hint">(' + esc(t.name) + ')</span>' : '—'}</td></tr>`;
     const b = ledgerOf(t.id).balance;
     return `<tr><td>${toFa(i + 1)}</td><td>${esc(t.unit || '—')}</td><td>${esc(t.name)}</td><td>${roleLabel(t)}</td><td>${fd(t.phone)}</td>
       <td>${t.role === 'owner' ? '—' : money(t.rent)}</td><td><b>${balText(b)}</b></td></tr>`;
   }).join('');
+  const nT = list.filter((x) => !x.vac && x.t.role !== 'owner').length, nO = list.filter((x) => !x.vac && x.t.role === 'owner').length, nV = vacant.length;
   return `<h1>لیست ساکنین ${esc(db.settings.owner || '')}</h1>
-    <div class="meta">تاریخ: ${toFa(J.long(today()))} • تعداد: ${toFa(list.length)} نفر (${toFa(list.filter((t) => t.role !== 'owner').length)} مستاجر، ${toFa(list.filter((t) => t.role === 'owner').length)} مالک)</div>
+    <div class="meta">تاریخ: ${toFa(J.long(today()))} • ${toFa(nT)} مستاجر، ${toFa(nO)} مالک، ${toFa(nV)} واحد خالی</div>
     ${list.length ? `<table><thead><tr><th>ردیف</th><th>واحد</th><th>نام</th><th>نوع</th><th>تلفن</th><th>اجاره ماهانه</th><th>وضعیت حساب</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="hint">ساکنی ثبت نشده است.</p>'}`;
 }
 function balancesReport() {
