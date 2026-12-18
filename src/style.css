@@ -264,3 +264,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
 .split-row span { flex: 1; }
 .field .split-row, .field label.check { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 400; color: var(--ink); margin: 0; }
 .field .split-row b.share { font-weight: 700; min-width: 120px; text-align: left; }
+
+/* statement (screen preview + print) */
+.stmt h1 { font-size: 20px; margin: 0 0 4px; }
+.stmt .meta { color: var(--muted); margin-bottom: 14px; }
+.stmt th { background: #f3f7f8; }
+.stmt td.debit { color: var(--danger); font-weight: 700; }
+.stmt td.credit { color: var(--ok); font-weight: 700; }
+.stmt tfoot td { font-weight: 700; background: #f6f9fa; border-top: 2px solid var(--line); }
+.stmt .total { margin-top: 14px; font-size: 16px; font-weight: 700; }
+@media print {
+  .stmt td.debit, .stmt td.credit { color: #000; }
+  .stmt th, .stmt tfoot td { background: #eee; }
+}

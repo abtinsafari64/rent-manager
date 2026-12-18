@@ -429,7 +429,7 @@ function tenantDetail(id) {
         <button class="btn sm" data-action="addEntry" data-tenant="${id}">${icon('plus')} ثبت بدهی</button>
         <button class="btn sm ok" data-action="addPayment" data-tenant="${id}">${icon('wallet')} ثبت پرداخت</button>
         <button class="btn sm ghost" data-action="remind" data-id="${id}" ${bal ? '' : 'disabled'}>${icon('send')} پیام یادآوری</button>
-        <button class="btn sm ghost" data-action="print" data-id="${id}" ${bal ? '' : 'disabled'}>${icon('print')} صورتحساب</button></div></div>
+        <button class="btn sm ghost" data-action="print" data-id="${id}">${icon('print')} صورتحساب</button></div></div>
     <div class="table-wrap">${list.length ? `<table><thead><tr><th>شرح</th><th>سررسید</th><th class="num">مبلغ (تومان)</th><th>وضعیت</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : emptyBox('هنوز موردی ثبت نشده', 'اجاره، شارژ یا قبض این مستاجر را ثبت کنید.')}</div>
     ${pays.length ? `<h3 style="margin:22px 0 8px">تاریخچه‌ی پرداخت‌ها</h3><div class="table-wrap"><table><thead><tr><th>تاریخ</th><th class="num">مبلغ (تومان)</th><th>توضیح</th><th></th></tr></thead><tbody>${payRows}</tbody></table></div>` : ''}`, { wide: true });
 }
@@ -674,7 +674,7 @@ function reminderText(t) {
   const list = unpaidOf(t.id).sort(sortEntries);
   const total = list.reduce((s, e) => s + rem(e), 0);
   const lines = list.map((e, i) => `${toFa(i + 1)}) ${e.title} — ${money(rem(e))} تومان (سررسید ${toFa(e.due)})`);
-  return `سلام ${t.name} عزیز 🌿\nیادآوری پرداخت${t.unit ? ' واحد ' + t.unit : ''}:\n${lines.join('\n')}\n\nجمع کل: ${money(total)} تومان\nلطفاً در اولین فرصت پرداخت فرمایید. با تشکر${db.settings.owner ? '\n' + db.settings.owner : ''}`;
+  return `سلام ${t.name} عزیز 🌿\nیادآوری پرداخت${t.unit ? ' واحد ' + t.unit : ''}:\n${lines.join('\n')}\n\nمانده قابل پرداخت: ${money(total)} تومان\nلطفاً در اولین فرصت پرداخت فرمایید. با تشکر${db.settings.owner ? '\n' + db.settings.owner : ''}`;
 }
 function remindModal(id) {
   const t = tenantById(id);
@@ -691,17 +691,46 @@ function remindModal(id) {
   $('#mWa', m).onclick = () => window.api.openExternal(`https://wa.me/${wa}?text=${encodeURIComponent($('#msg', m).value)}`);
   $('#mTg', m).onclick = () => window.api.openExternal(`https://t.me/share/url?url=%20&text=${encodeURIComponent($('#msg', m).value)}`);
 }
-function printInvoice(id) {
+// دفتر حساب یک مستاجر: بدهی‌ها و پرداخت‌ها به ترتیب تاریخ، همراه با مانده‌ی جاری
+function ledgerOf(id) {
+  const ev = [];
+  entriesOf(id).forEach((e) => {
+    ev.push({ date: e.due, order: 0, desc: e.title + (e.note ? ` (${e.note})` : ''), debit: e.amount, credit: 0 });
+    if (e.paid) {
+      const direct = e.amount - (e.paidAmount || 0);
+      if (direct > 0) ev.push({ date: e.paidDate || e.due, order: 1, desc: 'دریافت: ' + e.title, debit: 0, credit: direct });
+    }
+  });
+  paymentsOf(id).forEach((p) => ev.push({ date: p.date, order: 1, desc: 'پرداخت' + (p.note ? ' — ' + p.note : ''), debit: 0, credit: p.amount }));
+  ev.sort((a, b) => J.diff(b.date, a.date) || a.order - b.order);
+  let bal = 0, td = 0, tc = 0;
+  ev.forEach((r) => { bal += r.debit - r.credit; r.balance = bal; td += r.debit; tc += r.credit; });
+  return { rows: ev, totalDebit: td, totalCredit: tc, balance: bal };
+}
+const balText = (b) => (b > 0 ? `${money(b)} بدهکار` : b < 0 ? `${money(-b)} بستانکار` : 'تسویه');
+
+function statementHtml(id) {
   const t = tenantById(id);
-  const list = unpaidOf(id).sort(sortEntries);
-  const total = list.reduce((s, e) => s + rem(e), 0);
-  $('#print-area').innerHTML = `<h1>صورتحساب ${esc(db.settings.owner || '')}</h1>
-    <div>مستاجر: <b>${esc(t.name)}</b> ${t.unit ? '— واحد ' + esc(t.unit) : ''}</div>
-    <div>تاریخ صدور: ${toFa(J.long(today()))}</div>
-    <table><thead><tr><th>ردیف</th><th>شرح</th><th>سررسید</th><th>مبلغ (تومان)</th></tr></thead><tbody>
-    ${list.map((e, i) => `<tr><td>${toFa(i + 1)}</td><td>${esc(e.title)}</td><td>${toFa(e.due)}</td><td>${money(rem(e))}</td></tr>`).join('')}
-    </tbody></table><div class="total">جمع کل: ${money(total)} تومان</div>`;
-  setTimeout(() => window.print(), 80);
+  const L = ledgerOf(id);
+  const rows = L.rows.map((r, i) => `<tr><td>${toFa(i + 1)}</td><td>${toFa(r.date)}</td><td>${esc(r.desc)}</td>
+    <td class="debit">${r.debit ? money(r.debit) : ''}</td><td class="credit">${r.credit ? money(r.credit) : ''}</td>
+    <td><b>${balText(r.balance)}</b></td></tr>`).join('');
+  return `<h1>صورتحساب ${esc(db.settings.owner || '')}</h1>
+    <div class="meta">مستاجر: <b>${esc(t.name)}</b>${t.unit ? ' — واحد ' + esc(t.unit) : ''} • تاریخ صدور: ${toFa(J.long(today()))}</div>
+    ${L.rows.length ? `<table><thead><tr><th>ردیف</th><th>تاریخ</th><th>شرح</th><th>بدهی (افزایش)</th><th>پرداخت (کاهش)</th><th>مانده</th></tr></thead>
+      <tbody>${rows}</tbody>
+      <tfoot><tr><td colspan="3">جمع</td><td class="debit">${money(L.totalDebit)}</td><td class="credit">${money(L.totalCredit)}</td><td><b>${balText(L.balance)}</b></td></tr></tfoot></table>`
+      : '<p class="hint">هنوز موردی ثبت نشده است.</p>'}
+    <div class="total">${L.balance > 0 ? `مانده قابل پرداخت: ${money(L.balance)} تومان` : L.balance < 0 ? `پیش‌پرداخت (بستانکار): ${money(-L.balance)} تومان` : 'حساب تسویه است'}</div>`;
+}
+function statementModal(id) {
+  const t = tenantById(id);
+  const m = openModal('صورتحساب ' + esc(t.name), `<div class="stmt">${statementHtml(id)}</div>
+    <div class="form-actions"><button class="btn" id="stPrint">${icon('print')} چاپ / ذخیره PDF</button><button class="btn ghost" data-action="cancelForm">بازگشت</button></div>`, { wide: true });
+  $('#stPrint', m).onclick = () => {
+    $('#print-area').innerHTML = `<div class="stmt">${statementHtml(id)}</div>`;
+    setTimeout(() => window.print(), 80);
+  };
 }
 
 /* ---------- یادآوری‌ها ---------- */
@@ -789,7 +818,7 @@ const actions = {
   unpay: (d) => { const e = db.entries.find((x) => x.id === d.id); e.paid = false; e.paidDate = ''; e.paidAmount = 0; save(); refresh(); },
   generate: () => generateForm(),
   remind: (d) => remindModal(d.id),
-  print: (d) => printInvoice(d.id),
+  print: (d) => statementModal(d.id),
   toggleRem: (d, el) => { const r = db.reminders.find((x) => x.id === d.id); r.done = el.checked; save(); render(); },
   delRem: (d) => { db.reminders = db.reminders.filter((x) => x.id !== d.id); save(); render(); },
   saveSettings: () => {
