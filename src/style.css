@@ -277,3 +277,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
   .stmt td.debit, .stmt td.credit { color: #000; }
   .stmt th, .stmt tfoot td { background: #eee; }
 }
+
+/* tenant ledger */
+.ledger td.debit { color: var(--danger); font-weight: 700; white-space: nowrap; }
+.ledger td.credit { color: var(--ok); font-weight: 700; white-space: nowrap; }
+.ledger td { white-space: normal; }
+.ledger td:nth-child(5) { white-space: nowrap; }
+.ledger tfoot td { font-weight: 700; background: #f6f9fa; border-top: 2px solid var(--line); }
+.ledger th { background: #f3f7f8; }

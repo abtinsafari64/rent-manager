@@ -400,17 +400,27 @@ function tenantDetail(id) {
   if (!t) { detailId = null; return; }
   detailId = id;
   const bal = balanceOf(id);
-  const list = entriesOf(id).sort(sortEntries);
-  const rows = list.map((e) => `<tr>
-    <td><b>${esc(e.title)}</b><div class="hint">${TYPES[e.type] || ''}${e.note ? ' • ' + esc(e.note) : ''}</div></td>
-    <td>${fd(e.due)}</td><td class="num"><b>${money(e.amount)}</b>${e.paidAmount && !e.paid ? `<div class="hint">مانده: ${money(rem(e))}</div>` : ''}</td><td>${pill(e)}</td>
-    <td><div class="row-actions">
-      ${e.paid ? `<button class="btn sm ghost" data-action="unpay" data-id="${e.id}">لغو دریافت</button>` : `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت کامل</button>`}
-      <button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${e.id}">${icon('edit')}</button>
-      <button class="icon-btn" title="حذف" data-action="delEntry" data-id="${e.id}">${icon('trash')}</button></div></td></tr>`).join('');
-  const pays = paymentsOf(id).sort((a, b) => J.diff(a.date, b.date));
-  const payRows = pays.map((p) => `<tr><td>${fd(p.date)}</td><td class="num"><b>${money(p.amount)}</b></td><td>${esc(p.note || '—')}</td>
-    <td><div class="row-actions"><button class="icon-btn" title="حذف پرداخت" data-action="delPayment" data-id="${p.id}">${icon('trash')}</button></div></td></tr>`).join('');
+  const L = ledgerOf(id);
+  const entryMap = Object.fromEntries(entriesOf(id).map((e) => [e.id, e]));
+  const rows = L.rows.map((r) => {
+    let desc = '', actions = '';
+    if (r.kind === 'debt') {
+      const e = entryMap[r.id];
+      desc = `<b>${esc(e.title)}</b> ${pill(e)}<div class="hint">${TYPES[e.type] || ''}${e.note ? ' • ' + esc(e.note) : ''}${e.paidAmount && !e.paid ? ` • مانده‌ی این بدهی: ${money(rem(e))}` : ''}</div>`;
+      actions = `${e.paid ? `<button class="btn sm ghost" data-action="unpay" data-id="${e.id}">لغو دریافت</button>` : `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت کامل</button>`}
+        <button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${e.id}">${icon('edit')}</button>
+        <button class="icon-btn" title="حذف" data-action="delEntry" data-id="${e.id}">${icon('trash')}</button>`;
+    } else if (r.kind === 'payment') {
+      desc = `<b>پرداخت</b><div class="hint">${esc(r.note || '—')}${r.left ? ` • ${money(r.left)} تومان پیش‌پرداخت` : ''}</div>`;
+      actions = `<button class="icon-btn" title="حذف پرداخت" data-action="delPayment" data-id="${r.id}">${icon('trash')}</button>`;
+    } else {
+      desc = `<b>دریافت: ${esc(r.title)}</b><div class="hint">دریافت کامل</div>`;
+      actions = `<button class="btn sm ghost" data-action="unpay" data-id="${r.id}">لغو دریافت</button>`;
+    }
+    return `<tr><td>${fd(r.date)}</td><td>${desc}</td>
+      <td class="debit">${r.debit ? money(r.debit) : ''}</td><td class="credit">${r.credit ? money(r.credit) : ''}</td>
+      <td><b>${balText(r.balance)}</b></td><td><div class="row-actions">${actions}</div></td></tr>`;
+  }).join('');
   openModal('پرونده مستاجر', `
     <div class="detail-head"><div class="avatar lg">${esc(t.name.trim()[0] || '؟')}</div>
       <div class="grow"><div style="font-size:20px;font-weight:700">${esc(t.name)}</div>
@@ -430,8 +440,10 @@ function tenantDetail(id) {
         <button class="btn sm ok" data-action="addPayment" data-tenant="${id}">${icon('wallet')} ثبت پرداخت</button>
         <button class="btn sm ghost" data-action="remind" data-id="${id}" ${bal ? '' : 'disabled'}>${icon('send')} پیام یادآوری</button>
         <button class="btn sm ghost" data-action="print" data-id="${id}">${icon('print')} صورتحساب</button></div></div>
-    <div class="table-wrap">${list.length ? `<table><thead><tr><th>شرح</th><th>سررسید</th><th class="num">مبلغ (تومان)</th><th>وضعیت</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : emptyBox('هنوز موردی ثبت نشده', 'اجاره، شارژ یا قبض این مستاجر را ثبت کنید.')}</div>
-    ${pays.length ? `<h3 style="margin:22px 0 8px">تاریخچه‌ی پرداخت‌ها</h3><div class="table-wrap"><table><thead><tr><th>تاریخ</th><th class="num">مبلغ (تومان)</th><th>توضیح</th><th></th></tr></thead><tbody>${payRows}</tbody></table></div>` : ''}`, { wide: true });
+    <div class="table-wrap ledger">${L.rows.length ? `<table><thead><tr><th>تاریخ</th><th>شرح</th><th>بدهی (افزایش)</th><th>پرداخت (کاهش)</th><th>مانده</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+      <tfoot><tr><td colspan="2">جمع</td><td class="debit">${money(L.totalDebit)}</td><td class="credit">${money(L.totalCredit)}</td><td><b>${balText(L.balance)}</b></td><td></td></tr></tfoot></table>`
+      : emptyBox('هنوز موردی ثبت نشده', 'با «ثبت بدهی» یا «ثبت پرداخت» شروع کنید.')}</div>`, { wide: true });
 }
 
 /* ---------- اجاره / شارژ / قبوض ---------- */
@@ -695,13 +707,13 @@ function remindModal(id) {
 function ledgerOf(id) {
   const ev = [];
   entriesOf(id).forEach((e) => {
-    ev.push({ date: e.due, order: 0, desc: e.title + (e.note ? ` (${e.note})` : ''), debit: e.amount, credit: 0 });
+    ev.push({ kind: 'debt', id: e.id, date: e.due, order: 0, desc: e.title + (e.note ? ` (${e.note})` : ''), debit: e.amount, credit: 0 });
     if (e.paid) {
       const direct = e.amount - (e.paidAmount || 0);
-      if (direct > 0) ev.push({ date: e.paidDate || e.due, order: 1, desc: 'دریافت: ' + e.title, debit: 0, credit: direct });
+      if (direct > 0) ev.push({ kind: 'direct', id: e.id, date: e.paidDate || e.due, order: 1, desc: 'دریافت: ' + e.title, title: e.title, debit: 0, credit: direct });
     }
   });
-  paymentsOf(id).forEach((p) => ev.push({ date: p.date, order: 1, desc: 'پرداخت' + (p.note ? ' — ' + p.note : ''), debit: 0, credit: p.amount }));
+  paymentsOf(id).forEach((p) => ev.push({ kind: 'payment', id: p.id, date: p.date, order: 1, desc: 'پرداخت' + (p.note ? ' — ' + p.note : ''), note: p.note || '', left: p.left || 0, debit: 0, credit: p.amount }));
   ev.sort((a, b) => J.diff(b.date, a.date) || a.order - b.order);
   let bal = 0, td = 0, tc = 0;
   ev.forEach((r) => { bal += r.debit - r.credit; r.balance = bal; td += r.debit; tc += r.credit; });
