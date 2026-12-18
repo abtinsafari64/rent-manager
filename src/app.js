@@ -19,6 +19,7 @@ const DEFAULT_DB = () => ({
   tenants: [],
   entries: [],
   reminders: [],
+  payments: [],
   settings: { owner: '', remindDays: 3, notify: true, lastNotify: '' }
 });
 
@@ -71,6 +72,7 @@ async function loadDb() {
       db = { ...base, ...d, settings: { ...base.settings, ...(d.settings || {}) } };
       db.entries = db.entries || [];
       db.reminders = db.reminders || [];
+      db.payments = db.payments || [];
     }
   } catch (e) { console.error(e); }
 }
@@ -83,7 +85,39 @@ function save() {
 const tenantById = (id) => db.tenants.find((t) => t.id === id);
 const entriesOf = (id) => db.entries.filter((e) => e.tenantId === id);
 const unpaidOf = (id) => entriesOf(id).filter((e) => !e.paid);
-const balanceOf = (id) => unpaidOf(id).reduce((s, e) => s + e.amount, 0);
+// مانده‌ی هر ردیف (بعد از پرداخت‌های جزئی)
+const rem = (e) => (e.paid ? 0 : Math.max(0, e.amount - (e.paidAmount || 0)));
+const balanceOf = (id) => unpaidOf(id).reduce((s, e) => s + rem(e), 0);
+const paymentsOf = (id) => db.payments.filter((p) => p.tenantId === id);
+
+// پرداخت را از قدیمی‌ترین سررسید شروع به تسویه می‌کند
+function applyPayment(tenantId, amount, date, note) {
+  const list = unpaidOf(tenantId).sort(sortEntries);
+  let left = amount;
+  const allocs = [];
+  for (const e of list) {
+    if (left <= 0) break;
+    const use = Math.min(rem(e), left);
+    if (use <= 0) continue;
+    e.paidAmount = (e.paidAmount || 0) + use;
+    const completed = e.paidAmount >= e.amount;
+    if (completed) { e.paid = true; e.paidDate = date; }
+    allocs.push({ entryId: e.id, amount: use, completed });
+    left -= use;
+  }
+  db.payments.push({ id: uid(), tenantId, amount, date, note, allocs });
+}
+function revertPayment(id) {
+  const p = db.payments.find((x) => x.id === id);
+  if (!p) return;
+  for (const a of p.allocs || []) {
+    const e = db.entries.find((x) => x.id === a.entryId);
+    if (!e) continue;
+    e.paidAmount = Math.max(0, (e.paidAmount || 0) - a.amount);
+    if (a.completed) { e.paid = false; e.paidDate = ''; }
+  }
+  db.payments = db.payments.filter((x) => x.id !== id);
+}
 
 function status(e) {
   if (e.paid) return 'paid';
@@ -222,7 +256,7 @@ function entryItem(e, withPay = true) {
     <div class="avatar">${esc((t?.name || '؟').trim()[0] || '؟')}</div>
     <div class="li-main"><div class="li-title">${tenantLabel(t)}</div>
       <div class="li-sub">${esc(e.title)} • سررسید ${fd(e.due)} • ${when}</div></div>
-    <div class="li-amount">${money(e.amount)} <span class="hint">تومان</span></div>
+    <div class="li-amount">${money(rem(e) || e.amount)} <span class="hint">تومان${e.paidAmount && !e.paid ? ' (مانده)' : ''}</span></div>
     ${pill(e)}
     ${withPay && !e.paid ? `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت شد</button>` : ''}
   </div>`;
@@ -232,10 +266,11 @@ function viewDashboard() {
   const active = db.tenants.filter((t) => t.active);
   const unpaid = db.entries.filter((e) => !e.paid);
   const a = alerts();
-  const sum = (arr) => arr.reduce((s, e) => s + e.amount, 0);
+  const sum = (arr) => arr.reduce((s, e) => s + rem(e), 0);
   const [cy, cm] = J.parse(today());
   const prefix = `${cy}/${J.pad(cm)}`;
-  const received = sum(db.entries.filter((e) => e.paid && (e.paidDate || '').startsWith(prefix)));
+  const received = db.payments.filter((p) => (p.date || '').startsWith(prefix)).reduce((s, p) => s + p.amount, 0)
+    + db.entries.filter((e) => e.paid && (e.paidDate || '').startsWith(prefix)).reduce((s, e) => s + Math.max(0, e.amount - (e.paidAmount || 0)), 0);
 
   const upcoming = a.soon;
   const leaseHtml = a.leases.map((l) => `<div class="alert-strip ${l.days < 0 ? 'red' : 'amber'}">
@@ -243,7 +278,8 @@ function viewDashboard() {
 
   return pageHead('داشبورد', `امروز ${toFa(J.long(today()))} • وضعیت کلی ساختمان`,
     `<button class="btn ghost" data-action="generate">${icon('calendar')} صدور اجاره و شارژ ماهانه</button>
-     <button class="btn" data-action="addEntry">${icon('plus')} ثبت مورد جدید</button>`) + `
+     <button class="btn ok" data-action="addPayment">${icon('wallet')} ثبت پرداخت</button>
+     <button class="btn" data-action="addEntry">${icon('plus')} ثبت بدهی</button>`) + `
   <div class="grid g4 mb">
     <div class="card stat"><div class="ico teal">${icon('users')}</div><div class="label">مستاجران فعال</div>
       <div class="value">${toFa(active.length)}<span class="unit">نفر</span></div></div>
@@ -339,11 +375,14 @@ function tenantDetail(id) {
   const list = entriesOf(id).sort(sortEntries);
   const rows = list.map((e) => `<tr>
     <td><b>${esc(e.title)}</b><div class="hint">${TYPES[e.type] || ''}${e.note ? ' • ' + esc(e.note) : ''}</div></td>
-    <td>${fd(e.due)}</td><td class="num"><b>${money(e.amount)}</b></td><td>${pill(e)}</td>
+    <td>${fd(e.due)}</td><td class="num"><b>${money(e.amount)}</b>${e.paidAmount && !e.paid ? `<div class="hint">مانده: ${money(rem(e))}</div>` : ''}</td><td>${pill(e)}</td>
     <td><div class="row-actions">
-      ${e.paid ? `<button class="btn sm ghost" data-action="unpay" data-id="${e.id}">لغو دریافت</button>` : `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت شد</button>`}
+      ${e.paid ? `<button class="btn sm ghost" data-action="unpay" data-id="${e.id}">لغو دریافت</button>` : `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت کامل</button>`}
       <button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${e.id}">${icon('edit')}</button>
       <button class="icon-btn" title="حذف" data-action="delEntry" data-id="${e.id}">${icon('trash')}</button></div></td></tr>`).join('');
+  const pays = paymentsOf(id).sort((a, b) => J.diff(a.date, b.date));
+  const payRows = pays.map((p) => `<tr><td>${fd(p.date)}</td><td class="num"><b>${money(p.amount)}</b></td><td>${esc(p.note || '—')}</td>
+    <td><div class="row-actions"><button class="icon-btn" title="حذف پرداخت" data-action="delPayment" data-id="${p.id}">${icon('trash')}</button></div></td></tr>`).join('');
   openModal('پرونده مستاجر', `
     <div class="detail-head"><div class="avatar lg">${esc(t.name.trim()[0] || '؟')}</div>
       <div class="grow"><div style="font-size:20px;font-weight:700">${esc(t.name)}</div>
@@ -359,10 +398,12 @@ function tenantDetail(id) {
     <div class="balance-box ${bal ? 'debt' : 'clear'}">
       <div><div class="hint">مانده بدهی</div><div class="amt">${bal ? money(bal) + ' تومان' : 'تسویه کامل ✓'}</div></div>
       <div class="head-actions">
-        <button class="btn sm" data-action="addEntry" data-tenant="${id}">${icon('plus')} ثبت مورد</button>
+        <button class="btn sm" data-action="addEntry" data-tenant="${id}">${icon('plus')} ثبت بدهی</button>
+        <button class="btn sm ok" data-action="addPayment" data-tenant="${id}">${icon('wallet')} ثبت پرداخت</button>
         <button class="btn sm ghost" data-action="remind" data-id="${id}" ${bal ? '' : 'disabled'}>${icon('send')} پیام یادآوری</button>
         <button class="btn sm ghost" data-action="print" data-id="${id}" ${bal ? '' : 'disabled'}>${icon('print')} صورتحساب</button></div></div>
-    <div class="table-wrap">${list.length ? `<table><thead><tr><th>شرح</th><th>سررسید</th><th class="num">مبلغ (تومان)</th><th>وضعیت</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : emptyBox('هنوز موردی ثبت نشده', 'اجاره، شارژ یا قبض این مستاجر را ثبت کنید.')}</div>`, { wide: true });
+    <div class="table-wrap">${list.length ? `<table><thead><tr><th>شرح</th><th>سررسید</th><th class="num">مبلغ (تومان)</th><th>وضعیت</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : emptyBox('هنوز موردی ثبت نشده', 'اجاره، شارژ یا قبض این مستاجر را ثبت کنید.')}</div>
+    ${pays.length ? `<h3 style="margin:22px 0 8px">تاریخچه‌ی پرداخت‌ها</h3><div class="table-wrap"><table><thead><tr><th>تاریخ</th><th class="num">مبلغ (تومان)</th><th>توضیح</th><th></th></tr></thead><tbody>${payRows}</tbody></table></div>` : ''}`, { wide: true });
 }
 
 /* ---------- اجاره / شارژ / قبوض ---------- */
@@ -378,20 +419,21 @@ function viewEntries() {
     if (f.q && !((t?.name || '') + ' ' + e.title + ' ' + (t?.unit || '')).includes(f.q.trim())) return false;
     return true;
   }).sort(sortEntries);
-  const total = list.filter((e) => !e.paid).reduce((s, e) => s + e.amount, 0);
+  const total = list.filter((e) => !e.paid).reduce((s, e) => s + rem(e), 0);
   const rows = list.map((e) => {
     const t = tenantById(e.tenantId);
     return `<tr><td>${tenantLabel(t)}</td><td><b>${esc(e.title)}</b><div class="hint">${TYPES[e.type] || ''}</div></td>
-      <td>${fd(e.due)}</td><td class="num"><b>${money(e.amount)}</b></td><td>${pill(e)}</td>
+      <td>${fd(e.due)}</td><td class="num"><b>${money(e.amount)}</b>${e.paidAmount && !e.paid ? `<div class="hint">مانده: ${money(rem(e))}</div>` : ''}</td><td>${pill(e)}</td>
       <td><div class="row-actions">
-        ${e.paid ? `<button class="btn sm ghost" data-action="unpay" data-id="${e.id}">لغو دریافت</button>` : `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت شد</button>`}
+        ${e.paid ? `<button class="btn sm ghost" data-action="unpay" data-id="${e.id}">لغو دریافت</button>` : `<button class="btn sm ok" data-action="pay" data-id="${e.id}">دریافت کامل</button>`}
         <button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${e.id}">${icon('edit')}</button>
         <button class="icon-btn" title="حذف" data-action="delEntry" data-id="${e.id}">${icon('trash')}</button></div></td></tr>`;
   }).join('');
   const opt = (v, l, cur) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`;
   return pageHead('اجاره، شارژ و قبوض', `${toFa(list.length)} مورد • مجموع پرداخت‌نشده در این نما: ${money(total)} تومان`,
     `<button class="btn ghost" data-action="generate">${icon('calendar')} صدور ماهانه</button>
-     <button class="btn" data-action="addEntry">${icon('plus')} ثبت مورد جدید</button>`) + `
+     <button class="btn ok" data-action="addPayment">${icon('wallet')} ثبت پرداخت</button>
+     <button class="btn" data-action="addEntry">${icon('plus')} ثبت بدهی</button>`) + `
     <div class="toolbar">
       <input type="search" class="grow" id="entryQ" placeholder="جستجوی مستاجر یا شرح…" value="${esc(f.q)}">
       <select data-filter="status" style="width:170px">${opt('all', 'همه وضعیت‌ها', f.status)}${opt('unpaid', 'پرداخت‌نشده', f.status)}${opt('overdue', 'معوق', f.status)}${opt('soon', 'سررسید نزدیک', f.status)}${opt('pending', 'در انتظار', f.status)}${opt('paid', 'پرداخت‌شده', f.status)}</select>
@@ -403,8 +445,8 @@ function viewEntries() {
 
 function entryForm(id, tenantId) {
   if (!db.tenants.length) return toast('اول یک مستاجر ثبت کنید', 'err');
-  const e = id ? db.entries.find((x) => x.id === id) : { tenantId: tenantId || db.tenants[0].id, type: 'rent', title: '', amount: 0, due: today(), paid: false, paidDate: '', note: '' };
-  const m = openModal(id ? 'ویرایش مورد' : 'ثبت مورد جدید', `<form id="f">
+  const e = id ? db.entries.find((x) => x.id === id) : { tenantId: tenantId || db.tenants[0].id, type: 'rent', title: '', amount: 0, due: today(), paid: false, paidDate: '', paidAmount: 0, note: '' };
+  const m = openModal(id ? 'ویرایش مورد' : 'ثبت بدهی', `<form id="f">
     <div class="form-grid">
       <div class="field"><label>مستاجر *</label><select name="tenant">${db.tenants.map((t) => `<option value="${t.id}" ${t.id === e.tenantId ? 'selected' : ''}>${esc(t.name)}${t.unit ? ' — ' + esc(t.unit) : ''}</option>`).join('')}</select></div>
       <div class="field"><label>نوع *</label><select name="type">${Object.entries(TYPES).map(([k, v]) => `<option value="${k}" ${k === e.type ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -434,6 +476,38 @@ function entryForm(id, tenantId) {
   });
 }
 
+function paymentForm(tenantId) {
+  if (!db.tenants.length) return toast('اول یک مستاجر ثبت کنید', 'err');
+  const withDebt = db.tenants.filter((t) => balanceOf(t.id) > 0);
+  if (!withDebt.length) return toast('هیچ مستاجری بدهی ندارد', 'err');
+  const sel = tenantId && balanceOf(tenantId) > 0 ? tenantId : withDebt[0].id;
+  const m = openModal('ثبت پرداخت', `<form id="f">
+    <div class="form-grid">
+      <div class="field full"><label>مستاجر *</label><select name="tenant">${withDebt.map((t) => `<option value="${t.id}" ${t.id === sel ? 'selected' : ''}>${esc(t.name)}${t.unit ? ' — ' + esc(t.unit) : ''} (مانده ${money(balanceOf(t.id))})</option>`).join('')}</select></div>
+      <div class="field"><label>مبلغ پرداختی (تومان) *</label><input type="text" class="money" name="amount" value="${money(balanceOf(sel))}" inputmode="numeric" required></div>
+      <div class="field"><label>تاریخ پرداخت *</label>${dateInput('date', today())}</div>
+      <div class="field full"><label>توضیح (اختیاری)</label><input type="text" name="note" placeholder="مثلاً: واریز کارت به کارت"></div>
+    </div>
+    <p class="hint">پرداخت از قدیمی‌ترین بدهی شروع به تسویه می‌شود. مبلغ کمتر از مانده، پرداخت جزئی حساب می‌شود.</p>
+    <div class="form-actions"><button class="btn ok" type="submit">ثبت پرداخت</button><button class="btn ghost" type="button" data-action="cancelForm">انصراف</button></div></form>`);
+  $('select[name="tenant"]', m).addEventListener('change', (ev) => {
+    $('input[name="amount"]', m).value = money(balanceOf(ev.target.value));
+  });
+  $('#f', m).addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const tid = f.tenant.value;
+    const amount = parseNum(f.amount.value);
+    const date = readDate(f, 'date');
+    if (!amount) return toast('مبلغ را وارد کنید', 'err');
+    if (!date) return toast('تاریخ معتبر نیست', 'err');
+    if (amount > balanceOf(tid)) return toast('مبلغ از مانده‌ی بدهی بیشتر است', 'err');
+    applyPayment(tid, amount, date, f.note.value.trim());
+    save(); closeModal(); toast('پرداخت ثبت شد ✓');
+    refresh();
+  });
+}
+
 function generateForm() {
   const active = db.tenants.filter((t) => t.active);
   if (!active.length) return toast('مستاجر فعالی وجود ندارد', 'err');
@@ -456,7 +530,7 @@ function generateForm() {
       const make = (type, amount) => {
         if (!amount) return;
         if (db.entries.some((e) => e.tenantId === t.id && e.type === type && e.period === period)) return;
-        db.entries.push({ id: uid(), tenantId: t.id, type, title: `${TYPES[type]} ${J.months[mo - 1]} ${toFa(y)}`, amount, due, paid: false, paidDate: '', note: '', period });
+        db.entries.push({ id: uid(), tenantId: t.id, type, title: `${TYPES[type]} ${J.months[mo - 1]} ${toFa(y)}`, amount, due, paid: false, paidDate: '', paidAmount: 0, note: '', period });
         n++;
       };
       make('rent', t.rent);
@@ -469,8 +543,8 @@ function generateForm() {
 /* ---------- پیام و صورتحساب ---------- */
 function reminderText(t) {
   const list = unpaidOf(t.id).sort(sortEntries);
-  const total = list.reduce((s, e) => s + e.amount, 0);
-  const lines = list.map((e, i) => `${toFa(i + 1)}) ${e.title} — ${money(e.amount)} تومان (سررسید ${toFa(e.due)})`);
+  const total = list.reduce((s, e) => s + rem(e), 0);
+  const lines = list.map((e, i) => `${toFa(i + 1)}) ${e.title} — ${money(rem(e))} تومان (سررسید ${toFa(e.due)})`);
   return `سلام ${t.name} عزیز 🌿\nیادآوری پرداخت${t.unit ? ' واحد ' + t.unit : ''}:\n${lines.join('\n')}\n\nجمع کل: ${money(total)} تومان\nلطفاً در اولین فرصت پرداخت فرمایید. با تشکر${db.settings.owner ? '\n' + db.settings.owner : ''}`;
 }
 function remindModal(id) {
@@ -491,12 +565,12 @@ function remindModal(id) {
 function printInvoice(id) {
   const t = tenantById(id);
   const list = unpaidOf(id).sort(sortEntries);
-  const total = list.reduce((s, e) => s + e.amount, 0);
+  const total = list.reduce((s, e) => s + rem(e), 0);
   $('#print-area').innerHTML = `<h1>صورتحساب ${esc(db.settings.owner || '')}</h1>
     <div>مستاجر: <b>${esc(t.name)}</b> ${t.unit ? '— واحد ' + esc(t.unit) : ''}</div>
     <div>تاریخ صدور: ${toFa(J.long(today()))}</div>
     <table><thead><tr><th>ردیف</th><th>شرح</th><th>سررسید</th><th>مبلغ (تومان)</th></tr></thead><tbody>
-    ${list.map((e, i) => `<tr><td>${toFa(i + 1)}</td><td>${esc(e.title)}</td><td>${toFa(e.due)}</td><td>${money(e.amount)}</td></tr>`).join('')}
+    ${list.map((e, i) => `<tr><td>${toFa(i + 1)}</td><td>${esc(e.title)}</td><td>${toFa(e.due)}</td><td>${money(rem(e))}</td></tr>`).join('')}
     </tbody></table><div class="total">جمع کل: ${money(total)} تومان</div>`;
   setTimeout(() => window.print(), 80);
 }
@@ -552,7 +626,7 @@ function viewSettings() {
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <button class="btn" data-action="exportBackup">گرفتن فایل پشتیبان</button>
         <button class="btn ghost" data-action="importBackup">بازیابی از فایل پشتیبان</button></div>
-      <p class="hint" style="margin-top:16px">آمار: ${toFa(db.tenants.length)} مستاجر • ${toFa(db.entries.length)} ردیف مالی • ${toFa(db.reminders.length)} یادآوری</p></div>
+      <p class="hint" style="margin-top:16px">آمار: ${toFa(db.tenants.length)} مستاجر • ${toFa(db.entries.length)} ردیف مالی • ${toFa(db.payments.length)} پرداخت • ${toFa(db.reminders.length)} یادآوری</p></div>
   </div>`;
 }
 
@@ -569,16 +643,19 @@ const actions = {
     confirmBox(`مستاجر «${esc(t.name)}» و تمام ردیف‌های مالی او حذف شود؟ این کار قابل بازگشت نیست.`, () => {
       db.tenants = db.tenants.filter((x) => x.id !== d.id);
       db.entries = db.entries.filter((e) => e.tenantId !== d.id);
+      db.payments = db.payments.filter((p) => p.tenantId !== d.id);
       detailId = null; save(); toast('حذف شد'); render();
     });
   },
   addEntry: (d) => entryForm(null, d.tenant),
+  addPayment: (d) => paymentForm(d.tenant),
+  delPayment: (d) => confirmBox('این پرداخت حذف شود؟ بدهی‌هایی که با آن تسویه شده بودند دوباره باز می‌شوند.', () => { revertPayment(d.id); save(); toast('حذف شد'); refresh(); }),
   editEntry: (d) => entryForm(d.id),
   delEntry: (d) => confirmBox('این مورد حذف شود؟', () => {
     db.entries = db.entries.filter((e) => e.id !== d.id); save(); toast('حذف شد'); refresh();
   }),
   pay: (d) => { const e = db.entries.find((x) => x.id === d.id); e.paid = true; e.paidDate = today(); save(); toast('دریافت ثبت شد ✓'); refresh(); },
-  unpay: (d) => { const e = db.entries.find((x) => x.id === d.id); e.paid = false; e.paidDate = ''; save(); refresh(); },
+  unpay: (d) => { const e = db.entries.find((x) => x.id === d.id); e.paid = false; e.paidDate = ''; e.paidAmount = 0; save(); refresh(); },
   generate: () => generateForm(),
   remind: (d) => remindModal(d.id),
   print: (d) => printInvoice(d.id),
