@@ -260,7 +260,7 @@ const todayParts = () => today();
 /* ---------- ناوبری ---------- */
 const NAV = [
   { id: 'dashboard', label: 'داشبورد', icon: 'grid' },
-  { id: 'tenants', label: 'مستاجران', icon: 'users' },
+  { id: 'tenants', label: 'ساکنین', icon: 'users' },
   { id: 'entries', label: 'اجاره، شارژ و قبوض', icon: 'receipt' },
   { id: 'reminders', label: 'یادآوری‌ها', icon: 'bell' },
   { id: 'settings', label: 'تنظیمات و پشتیبان', icon: 'sliders' }
@@ -351,9 +351,9 @@ function viewTenants() {
     const over = unpaidOf(t.id).some((e) => status(e) === 'overdue');
     return `<div class="card tenant-card ${t.active ? '' : 'inactive'}" data-action="viewTenant" data-id="${t.id}">
       <div class="top"><div class="avatar">${esc(t.name.trim()[0] || '؟')}</div>
-        <div><div class="name">${esc(t.name)}</div><div class="hint">${t.unit ? 'واحد ' + esc(t.unit) : 'بدون شماره واحد'}${t.active ? '' : ' • تخلیه‌شده'}</div></div></div>
+        <div><div class="name">${esc(t.name)}</div><div class="hint">${t.role === 'owner' ? '<span class="pill gray">مالک</span> ' : ''}${t.unit ? 'واحد ' + esc(t.unit) : 'بدون شماره واحد'}${t.active ? '' : ' • تخلیه‌شده'}</div></div></div>
       <div class="meta">
-        <div>اجاره ماهانه<b>${money(t.rent)} تومان</b></div>
+        <div>اجاره ماهانه<b>${t.role === 'owner' ? 'ندارد (مالک)' : money(t.rent) + ' تومان'}</b></div>
         <div>شارژ ماهانه<b>${t.active ? money(chargeOf()) + ' تومان' : 'واحد خالی'}</b></div>
         <div>تلفن<b>${fd(t.phone)}</b></div>
         <div>پایان قرارداد<b>${fd(t.end)}</b></div>
@@ -362,29 +362,34 @@ function viewTenants() {
         <span class="pill ${bal === 0 ? 'paid' : over ? 'overdue' : 'pending'}">${bal === 0 ? (creditOf(t.id) ? 'اعتبار ' + money(creditOf(t.id)) : 'تسویه') : money(bal) + ' تومان'}</span></div>
     </div>`;
   }).join('');
-  return pageHead('مستاجران', `${toFa(db.tenants.length)} مستاجر ثبت شده`,
-    `<button class="btn" data-action="addTenant">${icon('plus')} مستاجر جدید</button>`) +
+  return pageHead('ساکنین (مستاجر و مالک)', `${toFa(db.tenants.length)} نفر ثبت شده`,
+    `<button class="btn ghost" data-action="printResidents">${icon('print')} چاپ لیست ساکنین</button>
+     <button class="btn ghost" data-action="printBalances">${icon('print')} چاپ بدهکاران و بستانکاران</button>
+     <button class="btn" data-action="addTenant">${icon('plus')} ساکن جدید</button>`) +
     `<div class="toolbar"><input type="search" class="grow" id="tenantSearch" placeholder="جستجوی نام، واحد یا تلفن…" value="${esc(tenantQuery)}"></div>` +
     (list.length ? `<div class="tenant-grid">${cards}</div>` : `<div class="card">${emptyBox('مستاجری پیدا نشد', 'با دکمه‌ی «مستاجر جدید» اولین مستاجر را ثبت کنید.')}</div>`);
 }
 
 function tenantForm(id) {
-  const t = id ? tenantById(id) : { name: '', unit: '', phone: '', rent: 0, charge: 0, deposit: 0, dueDay: 1, start: today(), end: '', notes: '', active: true };
-  const m = openModal(id ? 'ویرایش مستاجر' : 'مستاجر جدید', `<form id="f">
+  const t = id ? tenantById(id) : { role: 'tenant', name: '', unit: '', phone: '', rent: 0, charge: 0, deposit: 0, dueDay: 1, start: today(), end: '', notes: '', active: true };
+  const m = openModal(id ? 'ویرایش ساکن' : 'ساکن جدید', `<form id="f">
     <div class="form-grid">
       <div class="field"><label>نام و نام خانوادگی *</label><input type="text" name="name" value="${esc(t.name)}" required></div>
+      <div class="field"><label>نوع ساکن</label><select name="role"><option value="tenant" ${t.role !== 'owner' ? 'selected' : ''}>مستاجر (اجاره + شارژ + قبوض)</option><option value="owner" ${t.role === 'owner' ? 'selected' : ''}>مالک (فقط شارژ و قبوض، بدون اجاره)</option></select></div>
       <div class="field"><label>شماره واحد / پلاک</label><input type="text" name="unit" value="${esc(t.unit)}"></div>
       <div class="field"><label>شماره تماس</label><input type="text" name="phone" value="${esc(t.phone)}" inputmode="tel"></div>
       <div class="field"><label>روز سررسید ماهانه (۱ تا ۳۱)</label><input type="number" name="dueDay" min="1" max="31" value="${t.dueDay}"></div>
-      <div class="field"><label>اجاره ماهانه (تومان)</label><input type="text" class="money" name="rent" value="${t.rent ? money(t.rent) : ''}" inputmode="numeric"></div>
+      <div class="field" id="rentField"><label>اجاره ماهانه (تومان)</label><input type="text" class="money" name="rent" value="${t.rent ? money(t.rent) : ''}" inputmode="numeric"></div>
       <div class="field"><label>شارژ ماهانه</label><div class="hint" style="padding:9px 0">برای همه‌ی واحدهای پر یکسان است: ${money(chargeOf())} تومان (از تنظیمات یا هنگام صدور ماهانه عوض می‌شود)</div></div>
       <div class="field"><label>مبلغ ودیعه / رهن (تومان)</label><input type="text" class="money" name="deposit" value="${t.deposit ? money(t.deposit) : ''}" inputmode="numeric"></div>
-      <div class="field"><label>وضعیت</label><label class="check" style="margin-top:8px"><input type="checkbox" name="active" ${t.active ? 'checked' : ''}> مستاجر فعال است (واحد خالی نیست)</label></div>
+      <div class="field"><label>وضعیت</label><label class="check" style="margin-top:8px"><input type="checkbox" name="active" ${t.active ? 'checked' : ''}> ساکن فعال است (واحد خالی نیست)</label></div>
       <div class="field"><label>شروع قرارداد</label>${dateInput('start', t.start)}</div>
       <div class="field"><label>پایان قرارداد (اختیاری)</label>${dateInput('end', t.end)}</div>
       <div class="field full"><label>یادداشت</label><textarea name="notes">${esc(t.notes)}</textarea></div>
     </div>
     <div class="form-actions"><button class="btn" type="submit">ذخیره</button><button class="btn ghost" type="button" data-action="cancelForm">انصراف</button></div></form>`);
+  const syncRole = () => { $('#rentField', m).style.display = $('#f', m).role.value === 'owner' ? 'none' : ''; };
+  $('#f', m).role.addEventListener('change', syncRole); syncRole();
   $('#f', m).addEventListener('submit', (ev) => {
     ev.preventDefault();
     const f = ev.target;
@@ -393,9 +398,15 @@ function tenantForm(id) {
     const start = readDate(f, 'start', false);
     const end = readDate(f, 'end', false);
     if (start === undefined || end === undefined) return toast('تاریخ قرارداد معتبر نیست', 'err');
+    const unit = f.unit.value.trim();
+    if (unit && f.active.checked) {
+      const dup = db.tenants.find((x) => x.id !== id && x.active && x.unit && digits(x.unit) === digits(unit));
+      if (dup) return toast(`واحد ${unit} قبلاً برای «${dup.name}» ثبت شده است. شماره واحد نباید تکراری باشد.`, 'err');
+    }
+    const role = f.role.value === 'owner' ? 'owner' : 'tenant';
     const data = {
-      name, unit: f.unit.value.trim(), phone: f.phone.value.trim(),
-      rent: parseNum(f.rent.value), deposit: parseNum(f.deposit.value),
+      role, name, unit, phone: f.phone.value.trim(),
+      rent: role === 'owner' ? 0 : parseNum(f.rent.value), deposit: parseNum(f.deposit.value),
       dueDay: Math.min(31, Math.max(1, parseInt(f.dueDay.value, 10) || 1)),
       start, end, notes: f.notes.value.trim(), active: f.active.checked
     };
@@ -434,12 +445,12 @@ function tenantDetail(id) {
   openModal('پرونده مستاجر', `
     <div class="detail-head"><div class="avatar lg">${esc(t.name.trim()[0] || '؟')}</div>
       <div class="grow"><div style="font-size:20px;font-weight:700">${esc(t.name)}</div>
-        <div class="hint">${t.unit ? 'واحد ' + esc(t.unit) + ' • ' : ''}${fd(t.phone)} ${t.active ? '' : '• <span class="pill gray">تخلیه‌شده</span>'}</div></div>
+        <div class="hint">${t.role === 'owner' ? 'مالک • ' : ''}${t.unit ? 'واحد ' + esc(t.unit) + ' • ' : ''}${fd(t.phone)} ${t.active ? '' : '• <span class="pill gray">تخلیه‌شده</span>'}</div></div>
       <div class="head-actions">
         <button class="btn sm ghost" data-action="editTenant" data-id="${id}">${icon('edit')} ویرایش</button>
         <button class="btn sm ghost" data-action="delTenant" data-id="${id}">${icon('trash')} حذف</button></div></div>
     <div class="kv">
-      <div>اجاره ماهانه<b>${money(t.rent)}</b></div><div>شارژ ماهانه<b>${t.active ? money(chargeOf()) : 'واحد خالی'}</b></div>
+      <div>اجاره ماهانه<b>${t.role === 'owner' ? 'ندارد (مالک)' : money(t.rent)}</b></div><div>شارژ ماهانه<b>${t.active ? money(chargeOf()) : 'واحد خالی'}</b></div>
       <div>ودیعه / رهن<b>${money(t.deposit)}</b></div><div>سررسید هر ماه<b>روز ${toFa(t.dueDay)}</b></div>
       <div>شروع قرارداد<b>${fd(t.start)}</b></div><div>پایان قرارداد<b>${fd(t.end)}</b></div>
       <div style="grid-column:span 2">یادداشت<b style="font-weight:400">${t.notes ? esc(t.notes) : '—'}</b></div></div>
@@ -659,7 +670,7 @@ function generateForm() {
   if (!active.length) return toast('مستاجر فعالی وجود ندارد', 'err');
   const [cy, cm] = J.parse(today());
   const m = openModal('صدور اجاره و شارژ ماهانه', `<form id="f">
-    <p class="hint">برای ${toFa(active.length)} واحد دارای مستاجر فعال، اجاره (به مبلغ هر مستاجر) و شارژ (یک مبلغ برای همه) صادر می‌شود. واحدهای خالی شارژ نمی‌گیرند. اگر برای همان ماه قبلاً صادر شده باشد، تکرار نمی‌شود.</p>
+    <p class="hint">برای ${toFa(active.length)} واحد دارای مستاجر فعال، اجاره (به مبلغ هر مستاجر؛ مالکین اجاره ندارند) و شارژ (یک مبلغ برای همه) صادر می‌شود. واحدهای خالی شارژ نمی‌گیرند. اگر برای همان ماه قبلاً صادر شده باشد، تکرار نمی‌شود.</p>
     <div class="form-grid">
       <div class="field"><label>سال</label><input type="number" name="y" value="${cy}" min="1300" max="1600"></div>
       <div class="field"><label>ماه</label><select name="m">${J.months.map((n, i) => `<option value="${i + 1}" ${i + 1 === cm ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
@@ -682,7 +693,7 @@ function generateForm() {
         db.entries.push({ id: uid(), tenantId: t.id, type, title: `${TYPES[type]} ${J.months[mo - 1]} ${toFa(y)}`, amount, due, paid: false, paidDate: '', paidAmount: 0, note: '', period });
         n++;
       };
-      make('rent', t.rent);
+      if (t.role !== 'owner') make('rent', t.rent);
       make('charge', db.settings.charge);
       applyCredit(t.id);
     }
@@ -795,6 +806,41 @@ function statementModal(id) {
   };
 }
 
+/* ---------- گزارش‌های چاپی ---------- */
+function printModal(title, html) {
+  const m = openModal(title, `<div class="stmt">${html}</div>
+    <div class="form-actions"><button class="btn" id="rpPrint">${icon('print')} چاپ / ذخیره PDF</button><button class="btn ghost" data-action="closeModal">بستن</button></div>`, { wide: true });
+  $('#rpPrint', m).onclick = () => {
+    $('#print-area').innerHTML = `<div class="stmt">${html}</div>`;
+    setTimeout(() => window.print(), 80);
+  };
+}
+const unitKey = (t) => { const n = parseInt(digits(t.unit || ''), 10); return isNaN(n) ? 1e9 : n; };
+const roleLabel = (t) => (t.role === 'owner' ? 'مالک' : 'مستاجر');
+function residentsReport() {
+  const list = db.tenants.filter((t) => t.active).sort((a, b) => unitKey(a) - unitKey(b) || a.name.localeCompare(b.name, 'fa'));
+  const rows = list.map((t, i) => {
+    const b = ledgerOf(t.id).balance;
+    return `<tr><td>${toFa(i + 1)}</td><td>${esc(t.unit || '—')}</td><td>${esc(t.name)}</td><td>${roleLabel(t)}</td><td>${fd(t.phone)}</td>
+      <td>${t.role === 'owner' ? '—' : money(t.rent)}</td><td><b>${balText(b)}</b></td></tr>`;
+  }).join('');
+  return `<h1>لیست ساکنین ${esc(db.settings.owner || '')}</h1>
+    <div class="meta">تاریخ: ${toFa(J.long(today()))} • تعداد: ${toFa(list.length)} نفر (${toFa(list.filter((t) => t.role !== 'owner').length)} مستاجر، ${toFa(list.filter((t) => t.role === 'owner').length)} مالک)</div>
+    ${list.length ? `<table><thead><tr><th>ردیف</th><th>واحد</th><th>نام</th><th>نوع</th><th>تلفن</th><th>اجاره ماهانه</th><th>وضعیت حساب</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="hint">ساکنی ثبت نشده است.</p>'}`;
+}
+function balancesReport() {
+  const all = db.tenants.map((t) => ({ t, b: ledgerOf(t.id).balance })).filter((x) => x.b !== 0);
+  const deb = all.filter((x) => x.b > 0).sort((a, b) => b.b - a.b);
+  const cre = all.filter((x) => x.b < 0).sort((a, b) => a.b - b.b);
+  const table = (arr, sign) => arr.length ? `<table><thead><tr><th>ردیف</th><th>واحد</th><th>نام</th><th>نوع</th><th>تلفن</th><th>مبلغ (تومان)</th></tr></thead><tbody>
+    ${arr.map((x, i) => `<tr><td>${toFa(i + 1)}</td><td>${esc(x.t.unit || '—')}</td><td>${esc(x.t.name)}${x.t.active ? '' : ' (تخلیه‌شده)'}</td><td>${roleLabel(x.t)}</td><td>${fd(x.t.phone)}</td><td class="${sign > 0 ? 'debit' : 'credit'}"><b>${money(Math.abs(x.b))}</b></td></tr>`).join('')}
+    </tbody><tfoot><tr><td colspan="5">جمع</td><td class="${sign > 0 ? 'debit' : 'credit'}"><b>${money(arr.reduce((s, x) => s + Math.abs(x.b), 0))}</b></td></tr></tfoot></table>` : '<p class="hint">موردی نیست.</p>';
+  return `<h1>گزارش بدهکاران و بستانکاران ${esc(db.settings.owner || '')}</h1>
+    <div class="meta">تاریخ: ${toFa(J.long(today()))}</div>
+    <h2 style="margin:16px 0 0;font-size:16px">بدهکاران (${toFa(deb.length)} نفر)</h2>${table(deb, 1)}
+    <h2 style="margin:22px 0 0;font-size:16px">بستانکاران — پیش‌پرداخت (${toFa(cre.length)} نفر)</h2>${table(cre, -1)}`;
+}
+
 /* ---------- یادآوری‌ها ---------- */
 function viewReminders() {
   const a = alerts();
@@ -881,6 +927,8 @@ const actions = {
   generate: () => generateForm(),
   remind: (d) => remindModal(d.id),
   print: (d) => statementModal(d.id),
+  printResidents: () => printModal('لیست ساکنین', residentsReport()),
+  printBalances: () => printModal('بدهکاران و بستانکاران', balancesReport()),
   toggleRem: (d, el) => { const r = db.reminders.find((x) => x.id === d.id); r.done = el.checked; save(); render(); },
   delRem: (d) => { db.reminders = db.reminders.filter((x) => x.id !== d.id); save(); render(); },
   saveSettings: () => {
