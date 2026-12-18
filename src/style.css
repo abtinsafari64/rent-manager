@@ -252,3 +252,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
   #print-area th, #print-area td { border: 1px solid #999; padding: 6px 10px; }
   #print-area .total { margin-top: 14px; font-size: 16px; font-weight: 700; }
 }
+
+/* segmented switch + split list */
+.seg { display: flex; background: #eef3f5; border-radius: 14px; padding: 4px; margin-bottom: 16px; }
+.seg-btn { flex: 1; border: 0; background: transparent; padding: 9px; border-radius: 11px; cursor: pointer; font-weight: 700; color: var(--muted); }
+.seg-btn.active { background: #fff; color: var(--primary-d); box-shadow: 0 2px 8px rgba(0,0,0,.1); }
+.split-list { border: 1.5px solid var(--line); border-radius: 14px; max-height: 210px; overflow: auto; }
+.split-row { display: flex; align-items: center; gap: 10px; padding: 9px 14px; border-bottom: 1px dashed var(--line); cursor: pointer; }
+.split-row:last-child { border-bottom: 0; }
+.split-row input { width: 18px; height: 18px; accent-color: var(--primary); }
+.split-row span { flex: 1; }
+.field .split-row, .field label.check { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 400; color: var(--ink); margin: 0; }
+.field .split-row b.share { font-weight: 700; min-width: 120px; text-align: left; }
