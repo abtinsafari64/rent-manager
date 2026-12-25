@@ -1193,6 +1193,74 @@ function viewReminders() {
   </div>`;
 }
 
+/* ---------- ورود اطلاعات از برنامه‌ی «مدیریت مجتمع» ---------- */
+const isComplexBackup = (d) => !!d && Array.isArray(d.tenants) && Array.isArray(d.entries) && !Array.isArray(d.payments)
+  && (d.version != null || d.entries.some((e) => e && (e.kind === 'debt' || e.kind === 'pay')) || d.tenants.some((t) => t && (t.kind || t.cStart !== undefined)));
+function convertComplex(d) {
+  const prev = db;
+  const nd = { ...DEFAULT_DB(), tenants: [], entries: [], reminders: [], payments: [], bills: [] };
+  const cs = d.settings || {};
+  const pc = cs.pcts || {};
+  nd.settings = { ...DEFAULT_DB().settings, ...prev.settings, charge: Math.max(0, Math.round(cs.charge) || 0),
+    pcts: { water: { ...(pc.water || {}) }, electric: { ...(pc.elec || {}) }, gas: { ...(pc.gas || {}) } } };
+  const dueDay = Math.min(31, Math.max(1, Math.round(cs.dueDay) || 1));
+  (d.tenants || []).forEach((t) => {
+    if (!t || !t.name) return;
+    const m = t.meters || {};
+    nd.tenants.push({ id: String(t.id), name: String(t.name), unit: String(t.unit || ''), phone: String(t.phone || ''), rent: Math.max(0, +t.rent || 0), deposit: 0, dueDay,
+      start: normDay(t.cStart || '') || '', end: normDay(t.cEnd || '') || '', notes: '', active: t.active !== false, role: t.kind === 'owner' ? 'owner' : 'tenant',
+      meters: { water: m.water !== false, electric: m.elec !== false, gas: m.gas !== false } });
+  });
+  const ids = new Set(nd.tenants.map((t) => t.id));
+  const billMap = {};
+  (d.bills || []).forEach((b) => {
+    if (!b) return;
+    const type = b.type === 'elec' ? 'electric' : b.type;
+    const [y, mo] = String(b.month || '').split('/').map(Number);
+    const bill = { id: String(b.id), type, title: `${TYPES[type] || ''} ${J.months[(mo || 1) - 1] || ''} ${toFa(y || '')}`.trim(), total: Math.round(b.total) || 0, date: normDay(b.day) || today(), shares: [], rows: b.rows || [] };
+    nd.bills.push(bill); billMap[b.id] = bill;
+  });
+  const ev = (d.entries || []).filter((e) => e && ids.has(e.tenantId) && normDay(e.day) && e.amount > 0 && (e.kind === 'debt' || e.kind === 'pay'))
+    .map((e) => ({ ...e, day: normDay(e.day) }))
+    .sort((a, b) => J.diff(b.day, a.day) || (a.kind === b.kind ? 0 : a.kind === 'debt' ? -1 : 1) || (a.t || 0) - (b.t || 0));
+  const xp = {}, xe = {};
+  db = nd;
+  try {
+    for (const e of ev) {
+      if (e.kind === 'debt') {
+        const a = String(e.auto || '');
+        let type = 'other', period = '', m;
+        if ((m = a.match(/^(rent|charge):(\d{4}\/\d{2})$/))) { type = m[1]; period = m[2]; }
+        else if ((m = a.match(/^util:(water|elec|gas):/))) type = m[1] === 'elec' ? 'electric' : m[1];
+        const ent = { id: String(e.id), tenantId: e.tenantId, type, title: e.desc || TYPES[type], amount: Math.round(e.amount), due: e.day, paid: false, paidDate: '', paidAmount: 0, note: '', period };
+        const b = e.bill && billMap[e.bill];
+        if (b) { ent.billId = b.id; const r = b.rows.find((x) => x.tenantId === e.tenantId); b.shares.push({ tenantId: e.tenantId, pct: r ? r.use : 0, amount: ent.amount, entryId: ent.id }); }
+        if (e.xfer) xe[e.xfer] = ent;
+        nd.entries.push(ent); applyCredit(e.tenantId);
+      } else {
+        applyPayment(e.tenantId, Math.round(e.amount), e.day, e.desc || '');
+        const p = nd.payments[nd.payments.length - 1];
+        p.method = e.method || '';
+        if (e.method === 'انتقال' || e.xfer) p.xfer = true;
+        if (e.xfer) xp[e.xfer] = p;
+      }
+    }
+  } finally { db = prev; }
+  Object.keys(xp).forEach((k) => { if (xe[k]) { xp[k].xferTo = xe[k].id; xe[k].xferFrom = xp[k].id; } });
+  nd.bills.forEach((b) => { delete b.rows; });
+  (d.reminders || []).forEach((r) => { if (r && ids.has(r.tenantId) && r.text) nd.reminders.push({ id: String(r.id || uid()), tenantId: r.tenantId, title: String(r.text), date: today(), done: false }); });
+  return nd;
+}
+function importComplexFlow(d) {
+  const nd = convertComplex(d);
+  const nDebt = nd.entries.length, nPay = nd.payments.length;
+  const warn = db.tenants.length ? ` اطلاعات فعلی این برنامه (${toFa(db.tenants.length)} ساکن) پاک می‌شود و جایگزین آن می‌گردد.` : '';
+  confirmBox(`از برنامه‌ی مدیریت مجتمع وارد می‌شود: ${toFa(nd.tenants.length)} ساکن، ${toFa(nDebt)} بدهی، ${toFa(nPay)} پرداخت، ${toFa(nd.bills.length)} قبض تقسیم‌شده.${warn} ادامه می‌دهید؟`, () => {
+    db = nd; migrateDb(); save(); view = 'tenants'; detailId = null; closeModal();
+    toast('اطلاعات برنامه‌ی مجتمع وارد شد ✓'); render();
+  }, 'بله، وارد شود');
+}
+
 /* ---------- تنظیمات ---------- */
 function autoSaveCard() {
   const A = window.api.autosave;
@@ -1227,7 +1295,8 @@ function viewSettings() {
       <p class="hint">اطلاعات فقط روی همین کامپیوتر ذخیره می‌شود. از آن‌ها گاهی فایل پشتیبان بگیرید و برای انتقال به کامپیوتر دیگر هم می‌توانید از همین فایل استفاده کنید.</p>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <button class="btn" data-action="exportBackup">گرفتن فایل پشتیبان</button>
-        <button class="btn ghost" data-action="importBackup">بازیابی از فایل پشتیبان</button></div>
+        <button class="btn ghost" data-action="importBackup">بازیابی از فایل پشتیبان</button>
+        <button class="btn ghost" data-action="importComplex">📥 ورود اطلاعات از برنامه‌ی مدیریت مجتمع</button></div>
       <p class="hint" style="margin-top:16px">آمار: ${toFa(db.tenants.length)} مستاجر • ${toFa(db.entries.length)} ردیف مالی • ${toFa(db.payments.length)} پرداخت • ${toFa(db.reminders.length)} یادآوری</p></div>
   </div>`;
 }
@@ -1314,11 +1383,19 @@ const actions = {
   testNotify: () => { try { if (window.Notification && Notification.permission === 'default') Notification.requestPermission().then(() => checkNotifications(true)); else checkNotifications(true); } catch (e) { checkNotifications(true); } },
   autoEnable: async () => { await window.api.autosave.enable(); render(); },
   autoResume: async () => { await window.api.autosave.resume(); render(); },
+  importComplex: async () => {
+    const d = await window.api.importBackup();
+    if (d === null) return;
+    if (!isComplexBackup(d)) return toast('این فایل، پشتیبانِ برنامه‌ی مدیریت مجتمع نیست', 'err');
+    importComplexFlow(d);
+  },
   exportBackup: async () => { if (await window.api.exportBackup(db)) toast('فایل پشتیبان ذخیره شد'); },
   importBackup: async () => {
     const d = await window.api.importBackup();
     if (d === null) return;
+    if (isComplexBackup(d)) return importComplexFlow(d);
     if (!d || !Array.isArray(d.tenants) || !Array.isArray(d.entries)) return toast('فایل پشتیبان معتبر نیست', 'err');
+    if (d.entries.some((e) => !e || !e.due || !(e.amount > 0))) return toast('این فایل پشتیبان RentManager نیست. اگر از برنامه‌ی مدیریت مجتمع است، دکمه‌ی «ورود اطلاعات از برنامه‌ی مدیریت مجتمع» را بزنید', 'err');
     confirmBox(`با بازیابی، اطلاعات فعلی جایگزین می‌شود (${toFa(d.tenants.length)} مستاجر در فایل). ادامه می‌دهید؟`, () => {
       const base = DEFAULT_DB();
       db = { ...base, ...d, settings: { ...base.settings, ...(d.settings || {}) } };
