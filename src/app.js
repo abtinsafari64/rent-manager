@@ -20,7 +20,8 @@ const DEFAULT_DB = () => ({
   entries: [],
   reminders: [],
   payments: [],
-  settings: { owner: '', remindDays: 3, notify: true, lastNotify: '', charge: null, msgTemplate: null }
+  bills: [],
+  settings: { owner: '', remindDays: 3, notify: true, lastNotify: '', charge: null, msgTemplate: null, pcts: {}, smsTpl: null }
 });
 
 let db = DEFAULT_DB();
@@ -28,6 +29,42 @@ let view = 'dashboard';
 let detailId = null;
 const filters = { status: 'all', type: 'all', tenant: 'all', q: '' };
 let tenantQuery = '';
+const S = { lf: { from: '', to: '', issue: '' }, pf: { from: '', to: '', tenant: 'all', method: 'all', xfer: false }, rf: { from: '', to: '', onlyDebt: false } };
+const us = { type: 'water', month: 0, year: 0, total: '', date: '', round: true };
+const ST = { lf: S.lf, pf: S.pf, rf: S.rf, us };
+// تاریخ شمسی را از متن بخوان: '' خالی، null نامعتبر
+const normDay = (s) => {
+  const t = String(s || '').trim();
+  if (!t) return '';
+  const p = t.replace(/[۰-۹]/g, (d) => d.charCodeAt(0) - 1776).replace(/[٠-٩]/g, (d) => d.charCodeAt(0) - 1632).split(/[^0-9]+/).filter(Boolean);
+  if (p.length !== 3) return null;
+  const [y, m, d] = p.map(Number);
+  return y >= 1300 && y <= 1600 && J.valid(y, m, d) ? J.str(y, m, d) : null;
+};
+const dayField = (path, val, ph = '۱۴۰۵/۰۹/۰۱') => `<input type="text" data-st="${path}" data-kind="day" maxlength="10" value="${val ? toFa(val) : ''}" placeholder="${ph}" style="direction:ltr;text-align:center">`;
+const monthRange = (y, m) => [`${y}/${J.pad(m)}/01`, J.clampDate(y, m, 31)];
+function setRange(o, r) {
+  const [y, m] = J.parse(today());
+  if (r === 'all') { o.from = ''; o.to = ''; return; }
+  if (r === 'month') { [o.from, o.to] = monthRange(y, m); return; }
+  const back = (k) => { let mm = m - k, yy = y; while (mm < 1) { mm += 12; yy -= 1; } return [yy, mm]; };
+  if (r === 'prev') { const [yy, mm] = back(1); [o.from, o.to] = monthRange(yy, mm); return; }
+  if (r === 'three') { const [yy, mm] = back(2); o.from = monthRange(yy, mm)[0]; o.to = monthRange(y, m)[1]; }
+}
+const rangeBar = (key, o) => `<div class="row" style="margin-bottom:12px">
+  <label>از تاریخ${dayField(key + '.from', o.from)}</label><label>تا تاریخ${dayField(key + '.to', o.to, '۱۴۰۵/۰۹/۳۰')}</label>
+  <button class="btn sm ghost" data-action="range" data-st="${key}" data-r="month">این ماه</button>
+  <button class="btn sm ghost" data-action="range" data-st="${key}" data-r="prev">ماه قبل</button>
+  <button class="btn sm ghost" data-action="range" data-st="${key}" data-r="three">۳ ماه اخیر</button>
+  <button class="btn sm ghost" data-action="range" data-st="${key}" data-r="all">همه‌ی سابقه</button></div>`;
+// ردیف‌های دفتر در یک بازه + مانده‌ی اول دوره
+function rangeOf(L, from, to) {
+  let opening = 0;
+  if (from) { const before = L.rows.filter((r) => J.diff(r.date, from) > 0); if (before.length) opening = before[before.length - 1].balance; }
+  const rows = L.rows.filter((r) => (!from || J.diff(from, r.date) >= 0) && (!to || J.diff(r.date, to) >= 0));
+  const debit = rows.reduce((a, r) => a + r.debit, 0), credit = rows.reduce((a, r) => a + r.credit, 0);
+  return { opening, rows, debit, credit, closing: opening + debit - credit };
+}
 
 /* ---------- ابزارها ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -85,6 +122,8 @@ function save() {
 
 const chargeOf = () => db.settings.charge || 0;
 function migrateDb() {
+  if (!Array.isArray(db.bills)) db.bills = [];
+  if (!db.settings.pcts) db.settings.pcts = {};
   if (db.settings.charge == null) {
     const cs = db.tenants.map((t) => t.charge || 0).filter((x) => x > 0).sort((a, b) => a - b);
     db.settings.charge = cs.length ? cs[Math.floor(cs.length / 2)] : 0;
@@ -227,7 +266,7 @@ function openModal(title, body, { wide = false } = {}) {
     <div class="modal-head"><h3>${title}</h3><button class="icon-btn" data-action="closeModal" title="بستن">✕</button></div>
     <div class="modal-body">${body}</div></div>`;
   document.body.appendChild(m);
-  m.addEventListener('mousedown', (e) => { if (e.target === m) { detailId = null; closeModal(); } });
+  m.addEventListener('mousedown', (e) => { if (e.target === m) closeModal(); });
   return m;
 }
 function closeModal() { const m = $('#modal'); if (m) m.remove(); }
@@ -236,7 +275,7 @@ function confirmBox(msg, onYes, yesLabel = 'بله، حذف شود') {
   const m = openModal('تأیید', `<p>${msg}</p>
     <div class="form-actions"><button class="btn danger" id="cYes">${yesLabel}</button><button class="btn ghost" id="cNo">انصراف</button></div>`);
   $('#cYes', m).onclick = () => { closeModal(); onYes(); };
-  $('#cNo', m).onclick = () => { closeModal(); if (detailId) tenantDetail(detailId); };
+  $('#cNo', m).onclick = () => closeModal();
 }
 
 function dateInput(name, val) {
@@ -259,28 +298,33 @@ const todayParts = () => today();
 
 /* ---------- ناوبری ---------- */
 const NAV = [
-  { id: 'dashboard', label: 'داشبورد', icon: 'grid' },
-  { id: 'tenants', label: 'ساکنین', icon: 'users' },
-  { id: 'entries', label: 'اجاره، شارژ و قبوض', icon: 'receipt' },
-  { id: 'reminders', label: 'یادآوری‌ها', icon: 'bell' },
-  { id: 'settings', label: 'تنظیمات و پشتیبان', icon: 'sliders' }
+  { id: 'dashboard', label: 'داشبورد' },
+  { id: 'tenants', label: 'ساکنین' },
+  { id: 'util', label: 'آب / برق / گاز' },
+  { id: 'pays', label: '💵 واریزی‌ها' },
+  { id: 'report', label: 'گزارش بازه‌ی تاریخ' },
+  { id: 'entries', label: 'ریز همه‌ی ردیف‌ها' },
+  { id: 'reminders', label: 'یادآوری‌ها' },
+  { id: 'settings', label: 'تنظیمات و پشتیبان' }
 ];
 function renderNav() {
   const c = alertCount();
-  $('#nav').innerHTML = NAV.map((n) => `<button class="nav-item ${view === n.id ? 'active' : ''}" data-action="nav" data-view="${n.id}">
-    ${icon(n.icon)}<span>${n.label}</span>${n.id === 'reminders' && c ? `<span class="nav-badge">${toFa(c)}</span>` : ''}</button>`).join('');
+  $('#nav').innerHTML = NAV.map((n) => `<button class="tab ${(view === n.id || (view === 'tenant' && n.id === 'tenants')) ? 'active' : ''}" data-action="nav" data-view="${n.id}">
+    ${n.label}${n.id === 'reminders' && c ? `<span class="nav-badge">${toFa(c)}</span>` : ''}</button>`).join('');
   $('#sideDate').textContent = new Intl.DateTimeFormat('fa-IR', { weekday: 'long' }).format(new Date()) + ' ' + toFa(J.long(today()));
   $('#brandSub').textContent = db.settings.owner ? db.settings.owner : 'اجاره، شارژ و قبوض';
 }
-function go(v) { view = v; detailId = null; closeModal(); render(); $('.content').scrollTop = 0; }
+function go(v) { view = v; detailId = null; closeModal(); render(); window.scrollTo(0, 0); }
 
 function render() {
   renderNav();
-  const views = { dashboard: viewDashboard, tenants: viewTenants, entries: viewEntries, reminders: viewReminders, settings: viewSettings };
+  if (view === 'tenant' && !tenantById(detailId)) { view = 'tenants'; detailId = null; }
+  const views = { dashboard: viewDashboard, tenants: viewTenants, tenant: viewTenantPage, util: viewUtil, pays: viewPays, report: viewReport, entries: viewEntries, reminders: viewReminders, settings: viewSettings };
   $('#main').innerHTML = views[view]();
-  if (view === 'settings') window.api.getLogin().then((v) => { const c = $('#setLogin'); if (c) c.checked = v; }).catch(() => {});
+  if (view === 'util') updateUtil();
+  if (view === 'settings' && window.api.getLogin) window.api.getLogin().then((v) => { const c = $('#setLogin'); if (c) c.checked = v; }).catch(() => {});
 }
-function refresh() { render(); if (detailId) tenantDetail(detailId); }
+function refresh() { render(); }
 
 const pageHead = (title, sub, actions = '') => `<div class="page-head"><div><h1>${title}</h1><p>${sub}</p></div><div class="head-actions">${actions}</div></div>`;
 const emptyBox = (t, s) => `<div class="empty"><b>${t}</b>${s}</div>`;
@@ -343,31 +387,34 @@ function viewDashboard() {
 }
 
 /* ---------- مستاجران ---------- */
+const balBadge = (b) => `<span class="bal ${b > 0 ? 'debt' : b < 0 ? 'cred' : 'ok'}">${b > 0 ? money(b) + ' بدهکار' : b < 0 ? money(-b) + ' بستانکار' : 'تسویه'}</span>`;
 function viewTenants() {
   const q = tenantQuery.trim();
-  const list = db.tenants.filter((t) => !q || (t.name + ' ' + (t.unit || '') + ' ' + (t.phone || '')).includes(q));
-  const cards = list.map((t) => {
-    const bal = balanceOf(t.id);
-    const over = unpaidOf(t.id).some((e) => status(e) === 'overdue');
-    return `<div class="card tenant-card ${t.active ? '' : 'inactive'}" data-action="viewTenant" data-id="${t.id}">
-      <div class="top"><div class="avatar">${esc(t.name.trim()[0] || '؟')}</div>
-        <div><div class="name">${esc(t.name)}</div><div class="hint">${t.role === 'owner' ? '<span class="pill gray">مالک</span> ' : ''}${t.unit ? 'واحد ' + esc(t.unit) : 'بدون شماره واحد'}${t.active ? '' : ' • تخلیه‌شده'}</div></div></div>
-      <div class="meta">
-        <div>اجاره ماهانه<b>${t.role === 'owner' ? 'ندارد (مالک)' : money(t.rent) + ' تومان'}</b></div>
-        <div>شارژ ماهانه<b>${t.active ? money(chargeOf()) + ' تومان' : 'واحد خالی'}</b></div>
-        <div>تلفن<b>${fd(t.phone)}</b></div>
-        <div>پایان قرارداد<b>${fd(t.end)}</b></div>
-      </div>
-      <div class="foot"><span class="hint">مانده بدهی</span>
-        <span class="pill ${bal === 0 ? 'paid' : over ? 'overdue' : 'pending'}">${bal === 0 ? (creditOf(t.id) ? 'اعتبار ' + money(creditOf(t.id)) : 'تسویه') : money(bal) + ' تومان'}</span></div>
-    </div>`;
-  }).join('');
-  return pageHead('ساکنین (مستاجر و مالک)', `${toFa(db.tenants.length)} نفر ثبت شده`,
-    `<button class="btn ghost" data-action="printResidents">${icon('print')} چاپ لیست ساکنین</button>
-     <button class="btn ghost" data-action="printBalances">${icon('print')} چاپ بدهکاران و بستانکاران</button>
-     <button class="btn" data-action="addTenant">${icon('plus')} ساکن جدید</button>`) +
-    `<div class="toolbar"><input type="search" class="grow" id="tenantSearch" placeholder="جستجوی نام، واحد یا تلفن…" value="${esc(tenantQuery)}"></div>` +
-    (list.length ? `<div class="tenant-grid">${cards}</div>` : `<div class="card">${emptyBox('مستاجری پیدا نشد', 'با دکمه‌ی «مستاجر جدید» اولین مستاجر را ثبت کنید.')}</div>`);
+  const all = db.tenants.map((t) => ({ t, b: ledgerOf(t.id).balance }));
+  const list = all.filter(({ t }) => !q || (t.name + ' ' + (t.unit || '') + ' ' + (t.phone || '')).includes(q))
+    .sort((a, b) => unitKey(a.t) - unitKey(b.t) || a.t.name.localeCompare(b.t.name, 'fa'));
+  const debt = all.filter((x) => x.b > 0).reduce((a, x) => a + x.b, 0);
+  const rows = list.map(({ t, b }) => `<tr class="click" data-action="viewTenant" data-id="${t.id}">
+      <td><b>${esc(t.unit || '—')}</b></td>
+      <td><b>${esc(t.name)}</b> ${t.role === 'owner' ? '<span class="pill teal">مالک</span>' : ''} ${t.active ? '' : '<span class="pill gray">خالی</span>'}</td>
+      <td>${fd(t.phone)}</td><td>${t.role === 'owner' ? '—' : money(t.rent)}</td><td>${fd(t.end)}</td>
+      <td>${balBadge(b)}</td><td><button class="btn sm ghost" data-action="viewTenant" data-id="${t.id}">باز کردن</button></td></tr>`).join('');
+  return `<section class="stats">
+      <div class="stat main"><b>${money(debt)}</b><span>جمع بدهی ساکنین (تومان)</span></div>
+      <div class="stat"><b>${toFa(all.filter((x) => x.b > 0).length)}</b><span>ساکن بدهکار از ${toFa(all.filter((x) => x.t.active).length)} ساکن فعال</span></div>
+    </section>
+    <section class="card">
+      <div class="toolbar"><input type="search" class="grow" id="tenantSearch" placeholder="جستجوی نام، واحد یا تلفن…" value="${esc(tenantQuery)}" style="max-width:300px">
+        <button class="btn" data-action="addTenant">${icon('plus')} ساکن جدید</button>
+        <button class="btn ghost" data-action="generate">${icon('calendar')} ثبت اجاره و شارژ ماه</button>
+        <button class="btn ghost" data-action="printAll">🖨️ چاپ صورتحساب همه‌ی واحدها</button>
+        <button class="btn ghost" data-action="printResidents">${icon('print')} لیست ساکنین</button>
+        <button class="btn ghost" data-action="printBalances">${icon('print')} بدهکاران و بستانکاران</button>
+        <button class="btn ghost" data-action="sms">${icon('send')} پیامک</button></div>
+      <div class="table-wrap">${list.length ? `<table><thead><tr><th>واحد</th><th>نام</th><th>تلفن</th><th>اجاره ماهانه</th><th>پایان قرارداد</th><th>وضعیت حساب</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+        : emptyBox('ساکنی پیدا نشد', 'با دکمه‌ی «ساکن جدید» اولین ساکن را ثبت کنید.')}</div>
+      <p class="hint">روی هر ردیف بزنید تا صفحه‌ی حساب همان ساکن باز شود. شارژ ماهانه‌ی همه‌ی واحدها (${money(chargeOf())} تومان) از «تنظیمات» عوض می‌شود.</p>
+    </section>`;
 }
 
 function tenantForm(id) {
@@ -383,6 +430,10 @@ function tenantForm(id) {
       <div class="field"><label>شارژ ماهانه</label><div class="hint" style="padding:9px 0">برای همه‌ی واحدهای پر یکسان است: ${money(chargeOf())} تومان (از تنظیمات یا هنگام صدور ماهانه عوض می‌شود)</div></div>
       <div class="field"><label>مبلغ ودیعه / رهن (تومان)</label><input type="text" class="money" name="deposit" value="${t.deposit ? money(t.deposit) : ''}" inputmode="numeric"></div>
       <div class="field"><label>وضعیت</label><label class="check" style="margin-top:8px"><input type="checkbox" name="active" ${t.active ? 'checked' : ''}> ساکن فعال است (واحد خالی نیست)</label></div>
+      <div class="field full"><label>شرکت در تقسیم قبض</label><div style="display:flex;gap:18px;flex-wrap:wrap">
+        <label class="check"><input type="checkbox" name="mw" ${(t.meters ? t.meters.water !== false : true) ? 'checked' : ''}> آب</label>
+        <label class="check"><input type="checkbox" name="me" ${(t.meters ? t.meters.electric !== false : true) ? 'checked' : ''}> برق</label>
+        <label class="check"><input type="checkbox" name="mg" ${(t.meters ? t.meters.gas !== false : true) ? 'checked' : ''}> گاز</label></div></div>
       <div class="field"><label>شروع قرارداد</label>${dateInput('start', t.start)}</div>
       <div class="field"><label>پایان قرارداد (پیش‌فرض: یک سال بعد از شروع، قابل ویرایش)</label>${dateInput('end', t.end)}</div>
       <div class="field full"><label>یادداشت</label><textarea name="notes">${esc(t.notes)}</textarea></div>
@@ -427,7 +478,8 @@ function tenantForm(id) {
       role, name, unit, phone: f.phone.value.trim(),
       rent: role === 'owner' ? 0 : parseNum(f.rent.value), deposit: parseNum(f.deposit.value),
       dueDay: Math.min(31, Math.max(1, parseInt(f.dueDay.value, 10) || 1)),
-      start, end, notes: f.notes.value.trim(), active: f.active.checked
+      start, end, notes: f.notes.value.trim(), active: f.active.checked,
+      meters: { water: f.mw.checked, electric: f.me.checked, gas: f.mg.checked }
     };
     if (id) Object.assign(tenantById(id), data);
     else { const nt = { id: uid(), ...data }; db.tenants.push(nt); id = nt.id; }
@@ -437,13 +489,16 @@ function tenantForm(id) {
 }
 
 function tenantDetail(id) {
-  const t = tenantById(id);
-  if (!t) { detailId = null; return; }
-  detailId = id;
-  const bal = balanceOf(id);
-  const L = ledgerOf(id);
+  if (detailId !== id) { S.lf.from = ''; S.lf.to = ''; S.lf.issue = ''; }
+  detailId = id; view = 'tenant'; closeModal(); render(); window.scrollTo(0, 0);
+}
+function viewTenantPage() {
+  const id = detailId, t = tenantById(id);
+  const bal = balanceOf(id), L = ledgerOf(id);
+  const R = rangeOf(L, S.lf.from, S.lf.to);
+  const filtered = !!(S.lf.from || S.lf.to);
   const entryMap = Object.fromEntries(entriesOf(id).map((e) => [e.id, e]));
-  const rows = L.rows.map((r) => {
+  const rows = R.rows.map((r) => {
     let desc = '', actions = '';
     if (r.kind === 'debt') {
       const e = entryMap[r.id];
@@ -451,39 +506,53 @@ function tenantDetail(id) {
       actions = `<button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${e.id}">${icon('edit')}</button>
         <button class="icon-btn" title="حذف" data-action="delEntry" data-id="${e.id}">${icon('trash')}</button>`;
     } else if (r.kind === 'payment') {
-      desc = `<b>پرداخت</b><div class="hint">${esc(r.note || '—')}${r.left ? ` • ${money(r.left)} تومان پیش‌پرداخت` : ''}</div>`;
+      desc = `<b>${r.xfer ? 'انتقال بدهی' : 'پرداخت'}</b>${r.method ? ` <span class="pill gray">${esc(r.method)}</span>` : ''}<div class="hint">${esc(r.note || '—')}${r.left ? ` • ${money(r.left)} تومان پیش‌پرداخت` : ''}</div>`;
       actions = `<button class="icon-btn" title="حذف پرداخت" data-action="delPayment" data-id="${r.id}">${icon('trash')}</button>`;
     } else {
       desc = `<b>دریافت: ${esc(r.title)}</b><div class="hint">دریافت کامل</div>`;
       actions = `<button class="icon-btn" title="ویرایش" data-action="editEntry" data-id="${r.id}">${icon('edit')}</button>`;
     }
-    return `<tr><td>${fd(r.date)}</td><td>${desc}</td>
+    return `<tr><td>${fd(r.date)}</td><td class="wrap">${desc}</td>
       <td class="debit">${r.debit ? money(r.debit) : ''}</td><td class="credit">${r.credit ? money(r.credit) : ''}</td>
       <td><b>${balText(r.balance)}</b></td><td><div class="row-actions">${actions}</div></td></tr>`;
   }).join('');
-  openModal('پرونده مستاجر', `
-    <div class="detail-head"><div class="avatar lg">${esc(t.name.trim()[0] || '؟')}</div>
-      <div class="grow"><div style="font-size:20px;font-weight:700">${esc(t.name)}</div>
-        <div class="hint">${t.role === 'owner' ? 'مالک • ' : ''}${t.unit ? 'واحد ' + esc(t.unit) + ' • ' : ''}${fd(t.phone)} ${t.active ? '' : '• <span class="pill gray">تخلیه‌شده</span>'}</div></div>
-      <div class="head-actions">
-        <button class="btn sm ghost" data-action="editTenant" data-id="${id}">${icon('edit')} ویرایش</button>
-        <button class="btn sm ghost" data-action="delTenant" data-id="${id}">${icon('trash')} حذف</button></div></div>
+  const myRems = db.reminders.filter((r) => r.tenantId === id).sort((a, b) => (a.done - b.done) || J.diff(b.date, a.date));
+  const remBox = `<div class="remind"><h3>🔔 یادآوری برای این مستاجر</h3>
+    ${myRems.map((r) => `<div class="rem"><input type="checkbox" ${r.done ? 'checked' : ''} data-action="toggleRem" data-id="${r.id}">
+      <span style="${r.done ? 'text-decoration:line-through;opacity:.55' : ''}">${esc(r.title)} <small class="hint">(${fd(r.date)})</small></span>
+      <button class="icon-btn" data-action="delRem" data-id="${r.id}">${icon('trash')}</button></div>`).join('')}
+    <form id="tRemForm" class="remform" autocomplete="off"><input type="text" name="title" placeholder="یادآوری تازه بنویسید (مثلاً: چک آخر ماه را بگیر)" required>
+      <div style="width:230px">${dateInput('date', today())}</div><button class="btn sm" type="submit">افزودن یادآوری</button></form></div>`;
+  return `<div class="toolbar">
+      <button class="btn ghost" data-action="nav" data-view="tenants">← بازگشت به فهرست</button>
+      <button class="btn sm ghost" data-action="editTenant" data-id="${id}">${icon('edit')} ویرایش مشخصات</button>
+      <button class="btn sm del" data-action="delTenant" data-id="${id}">${icon('trash')} حذف</button></div>
+    <h2 class="pg-name">${esc(t.name)} ${t.role === 'owner' ? '<span class="pill teal">مالک</span>' : ''} ${t.active ? '' : '<span class="pill gray">واحد خالی / تخلیه‌شده</span>'}</h2>
+    <div class="contract">${t.unit ? 'واحد ' + esc(t.unit) + ' • ' : ''}تلفن: ${fd(t.phone)} • قرارداد: ${t.start ? 'از ' + fd(t.start) : '—'}${t.end ? ' تا ' + fd(t.end) : ''}</div>
     <div class="kv">
       <div>اجاره ماهانه<b>${t.role === 'owner' ? 'ندارد (مالک)' : money(t.rent)}</b></div><div>شارژ ماهانه<b>${t.active ? money(chargeOf()) : 'واحد خالی'}</b></div>
       <div>ودیعه / رهن<b>${money(t.deposit)}</b></div><div>سررسید هر ماه<b>روز ${toFa(t.dueDay)}</b></div>
-      <div>شروع قرارداد<b>${fd(t.start)}</b></div><div>پایان قرارداد<b>${fd(t.end)}</b></div>
-      <div style="grid-column:span 2">یادداشت<b style="font-weight:400">${t.notes ? esc(t.notes) : '—'}</b></div></div>
-    <div class="balance-box ${bal ? 'debt' : 'clear'}">
-      <div><div class="hint">مانده بدهی</div><div class="amt">${bal ? money(bal) + ' تومان' : 'تسویه کامل ✓'}</div>${creditOf(id) ? `<div class="hint">پیش‌پرداخت (اعتبار): ${money(creditOf(id))} تومان — از بدهی‌های بعدی کم می‌شود</div>` : ''}</div>
-      <div class="head-actions">
-        <button class="btn sm" data-action="addEntry" data-tenant="${id}">${icon('plus')} ثبت بدهی</button>
-        <button class="btn sm ok" data-action="addPayment" data-tenant="${id}">${icon('wallet')} ثبت پرداخت</button>
-        <button class="btn sm ghost" data-action="remind" data-id="${id}" ${bal ? '' : 'disabled'}>${icon('send')} پیام یادآوری</button>
-        <button class="btn sm ghost" data-action="print" data-id="${id}">${icon('print')} صورتحساب</button></div></div>
-    <div class="table-wrap ledger">${L.rows.length ? `<table><thead><tr><th>تاریخ</th><th>شرح</th><th>بدهی (افزایش)</th><th>پرداخت (کاهش)</th><th>مانده</th><th></th></tr></thead>
-      <tbody>${rows}</tbody>
-      <tfoot><tr><td colspan="2">جمع</td><td class="debit">${money(L.totalDebit)}</td><td class="credit">${money(L.totalCredit)}</td><td><b>${balText(L.balance)}</b></td><td></td></tr></tfoot></table>`
-      : emptyBox('هنوز موردی ثبت نشده', 'با «ثبت بدهی» یا «ثبت پرداخت» شروع کنید.')}</div>`, { wide: true });
+      <div style="grid-column:span 4">یادداشت<b style="font-weight:400">${t.notes ? esc(t.notes) : '—'}</b></div></div>
+    ${remBox}
+    <section class="stats3">
+      <div class="stat"><b>${money(L.totalDebit)}</b><span>جمع بدهی‌ها</span></div>
+      <div class="stat"><b>${money(L.totalCredit)}</b><span>جمع پرداخت‌ها</span></div>
+      <div class="stat main"><b class="${bal ? 'neg' : 'posv'}">${bal ? money(bal) : money(creditOf(id))}</b><span>${bal ? 'مانده بدهی (تومان)' : creditOf(id) ? 'پیش‌پرداخت (بستانکار)' : 'تسویه کامل ✓'}</span></div>
+    </section>
+    <div class="toolbar">
+      <button class="btn debt" data-action="addEntry" data-tenant="${id}">➕ ثبت بدهی</button>
+      <button class="btn pay" data-action="addPayment" data-tenant="${id}">💵 ثبت پرداخت</button>
+      <button class="btn ghost" data-action="xfer" data-id="${id}">🔁 انتقال بدهی به واحد دیگر</button>
+      <button class="btn ghost" data-action="remind" data-id="${id}" ${bal ? '' : 'disabled'}>${icon('send')} پیام یادآوری</button></div>
+    <section class="card">
+      ${rangeBar('lf', S.lf)}
+      <div class="row" style="margin-bottom:12px"><label>تاریخ صدور روی برگه (خالی = امروز)${dayField('lf.issue', S.lf.issue, '۱۴۰۵/۰۹/۳۰')}</label>
+        <button class="btn" data-action="print" data-id="${id}">🖨️ چاپ صورتحساب</button></div>
+      <div class="table-wrap ledger">${(R.rows.length || R.opening) ? `<table><thead><tr><th>تاریخ</th><th>شرح</th><th>بدهی</th><th>پرداخت</th><th>مانده</th><th></th></tr></thead>
+        <tbody>${filtered && R.opening ? `<tr class="open-row"><td></td><td colspan="3"><b>مانده از قبل از ${fd(S.lf.from)}</b></td><td><b>${balText(R.opening)}</b></td><td></td></tr>` : ''}${rows}</tbody>
+        <tfoot><tr><td colspan="2">${filtered ? 'جمع این بازه' : 'جمع'}</td><td class="debit">${money(R.debit)}</td><td class="credit">${money(R.credit)}</td><td><b>${balText(R.closing)}</b></td><td></td></tr></tfoot></table>`
+        : emptyBox(filtered ? 'در این بازه موردی نیست' : 'هنوز موردی ثبت نشده', 'با «ثبت بدهی» یا «ثبت پرداخت» شروع کنید.')}</div>
+    </section>`;
 }
 
 /* ---------- اجاره / شارژ / قبوض ---------- */
@@ -591,7 +660,8 @@ function txnForm(mode, tenantId) {
         <div class="field full"><label>مستاجر *</label><select name="tenant">${tenantOptions(sel, true)}</select></div>
         <div class="field"><label>مبلغ پرداختی (تومان) *</label><input type="text" class="money" name="amount" value="${bal ? money(bal) : ''}" inputmode="numeric" required></div>
         <div class="field"><label>تاریخ پرداخت *</label>${dateInput('date', today())}</div>
-        <div class="field full"><label>بابت (اختیاری)</label><input type="text" name="note" placeholder="مثلاً: واریز کارت به کارت، اجاره‌ی آذر"></div>
+        <div class="field"><label>روش پرداخت</label><select name="method"><option value="">—</option><option>نقد</option><option>کارت</option><option>حواله</option><option>چک</option></select></div>
+        <div class="field"><label>بابت (اختیاری)</label><input type="text" name="note" placeholder="مثلاً: اجاره‌ی آذر"></div>
       </div>
       <p class="hint">پرداخت از قدیمی‌ترین بدهی شروع به تسویه می‌شود. اگر مبلغ از مانده بیشتر باشد، باقی‌مانده به‌عنوان پیش‌پرداخت نگه داشته می‌شود و از بدهی‌های بعدی کم می‌شود.</p>
       <div class="form-actions"><button class="btn ok" type="submit">ثبت پرداخت</button><button class="btn ghost" type="button" data-action="cancelForm">انصراف</button></div>`;
@@ -622,65 +692,11 @@ function txnForm(mode, tenantId) {
       toast('بدهی ثبت شد');
     } else {
       applyPayment(tid, amount, date, f.elements['note'].value.trim());
+      db.payments[db.payments.length - 1].method = f.elements['method'].value;
       const extra = Math.max(0, amount - Math.max(0, balanceOf(tid)));
       toast(creditOf(tid) > 0 ? `پرداخت ثبت شد • ${money(creditOf(tid))} تومان پیش‌پرداخت` : 'پرداخت ثبت شد ✓');
     }
     save(); closeModal(); refresh();
-  });
-}
-
-function splitForm() {
-  const active = db.tenants.filter((t) => t.active);
-  if (!active.length) return toast('مستاجر فعالی وجود ندارد', 'err');
-  const m = openModal('تقسیم قبض بین واحدها', `<form id="f">
-    <div class="form-grid">
-      <div class="field"><label>نوع قبض *</label><select name="type"><option value="water">${TYPES.water}</option><option value="electric">${TYPES.electric}</option><option value="gas">${TYPES.gas}</option><option value="other">${TYPES.other}</option></select></div>
-      <div class="field"><label>مبلغ کل قبض (تومان) *</label><input type="text" class="money" name="total" inputmode="numeric" required></div>
-      <div class="field"><label>تاریخ سررسید *</label>${dateInput('date', today())}</div>
-      <div class="field"><label>بابت (اختیاری)</label><input type="text" name="title" placeholder="مثلاً: قبض برق آذر"></div>
-      <div class="field full"><label>واحدهای شریک در این قبض — واحد خالی را بردارید</label>
-        <div class="split-list">${active.map((t) => `<label class="split-row"><input type="checkbox" class="pick" value="${t.id}" checked>
-          <span>${esc(t.name)}${t.unit ? ' — واحد ' + esc(t.unit) : ''}</span><b class="share" data-id="${t.id}"></b></label>`).join('')}</div></div>
-      <div class="field full"><label class="check"><input type="checkbox" name="round" checked> گرد کردن سهم هر واحد به نزدیک‌ترین ۱٬۰۰۰ تومان</label></div>
-    </div>
-    <div id="splitSum" class="hint" style="margin-bottom:4px"></div>
-    <div class="form-actions"><button class="btn" type="submit">ثبت سهم‌ها</button><button class="btn ghost" type="button" data-action="cancelForm">انصراف</button></div></form>`);
-  const f = $('#f', m);
-  let shares = {};
-  function calc() {
-    const ids = [...m.querySelectorAll('.pick:checked')].map((x) => x.value);
-    const total = parseNum(f.elements['total'].value);
-    const n = ids.length, round = f.elements['round'].checked;
-    shares = {};
-    if (n && total) {
-      const base = round ? Math.round(total / n / 1000) * 1000 : Math.floor(total / n);
-      ids.forEach((id, i) => { shares[id] = (!round && i === n - 1) ? total - base * (n - 1) : base; });
-    }
-    m.querySelectorAll('.share').forEach((el) => { el.textContent = shares[el.dataset.id] != null ? money(shares[el.dataset.id]) + ' تومان' : ''; });
-    const sum = Object.values(shares).reduce((a, b) => a + b, 0);
-    $('#splitSum', m).textContent = n && total
-      ? `سهم هر واحد حدود ${money(sum / n)} تومان • ${toFa(n)} واحد • جمع سهم‌ها ${money(sum)} از ${money(total)} تومان` + (sum !== total ? ` (اختلاف ${money(Math.abs(sum - total))} تومان بخاطر گرد کردن)` : '')
-      : (n ? '' : 'حداقل یک واحد را انتخاب کنید.');
-  }
-  f.addEventListener('input', calc);
-  f.addEventListener('change', calc);
-  f.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    const total = parseNum(f.elements['total'].value);
-    const due = readDate(f, 'date');
-    const ids = Object.keys(shares);
-    if (!total) return toast('مبلغ کل قبض را وارد کنید', 'err');
-    if (!due) return toast('تاریخ معتبر نیست', 'err');
-    if (!ids.length) return toast('حداقل یک واحد را انتخاب کنید', 'err');
-    const type = f.elements['type'].value;
-    const base = f.elements['title'].value.trim() || TYPES[type];
-    for (const id of ids) {
-      if (shares[id] <= 0) continue;
-      db.entries.push({ id: uid(), tenantId: id, type, title: base, amount: shares[id], due, paid: false, paidDate: '', paidAmount: 0,
-        note: `سهم از قبض ${money(total)} تومان بین ${toFa(ids.length)} واحد`, period: '' });
-      applyCredit(id);
-    }
-    save(); closeModal(); toast(`قبض بین ${toFa(ids.length)} واحد تقسیم شد`); refresh();
   });
 }
 
@@ -801,13 +817,13 @@ function remindModal(id) {
 function ledgerOf(id) {
   const ev = [];
   entriesOf(id).forEach((e) => {
-    ev.push({ kind: 'debt', id: e.id, date: e.due, order: 0, desc: e.title + (e.note ? ` (${e.note})` : ''), debit: e.amount, credit: 0 });
+    ev.push({ kind: 'debt', id: e.id, date: e.due, order: 0, xfer: !!e.xferFrom, desc: e.title + (e.note ? ` (${e.note})` : ''), debit: e.amount, credit: 0 });
     if (e.paid) {
       const direct = e.amount - (e.paidAmount || 0);
       if (direct > 0) ev.push({ kind: 'direct', id: e.id, date: e.paidDate || e.due, order: 1, desc: 'دریافت: ' + e.title, title: e.title, debit: 0, credit: direct });
     }
   });
-  paymentsOf(id).forEach((p) => ev.push({ kind: 'payment', id: p.id, date: p.date, order: 1, desc: 'پرداخت' + (p.note ? ' — ' + p.note : ''), note: p.note || '', left: p.left || 0, debit: 0, credit: p.amount }));
+  paymentsOf(id).forEach((p) => ev.push({ kind: 'payment', id: p.id, date: p.date, order: 1, desc: 'پرداخت' + (p.note ? ' — ' + p.note : ''), note: p.note || '', method: p.method || '', xfer: !!p.xfer, left: p.left || 0, debit: 0, credit: p.amount }));
   ev.sort((a, b) => J.diff(b.date, a.date) || a.order - b.order);
   let bal = 0, td = 0, tc = 0;
   ev.forEach((r) => { bal += r.debit - r.credit; r.balance = bal; td += r.debit; tc += r.credit; });
@@ -815,26 +831,31 @@ function ledgerOf(id) {
 }
 const balText = (b) => (b > 0 ? `${money(b)} بدهکار` : b < 0 ? `${money(-b)} بستانکار` : 'تسویه');
 
-function statementHtml(id) {
+function statementHtml(id, o = {}) {
   const t = tenantById(id);
   const L = ledgerOf(id);
-  const rows = L.rows.map((r, i) => `<tr><td>${toFa(i + 1)}</td><td>${toFa(r.date)}</td><td>${esc(r.desc)}</td>
+  const { from = '', to = '', issue = '' } = o;
+  const R = rangeOf(L, from, to);
+  const body = R.rows.map((r, i) => `<tr><td>${toFa(i + 1)}</td><td>${toFa(r.date)}</td><td>${esc(r.desc)}${r.method ? ' (' + esc(r.method) + ')' : ''}</td>
     <td class="debit">${r.debit ? money(r.debit) : ''}</td><td class="credit">${r.credit ? money(r.credit) : ''}</td>
     <td><b>${balText(r.balance)}</b></td></tr>`).join('');
+  const open = from && R.opening ? `<tr><td></td><td colspan="4"><b>مانده از قبل از ${toFa(from)}</b></td><td><b>${balText(R.opening)}</b></td></tr>` : '';
+  const period = from || to ? ` • بازه: ${from ? 'از ' + toFa(from) : ''} ${to ? 'تا ' + toFa(to) : ''}` : '';
   return `<h1>صورتحساب ${esc(db.settings.owner || '')}</h1>
-    <div class="meta">مستاجر: <b>${esc(t.name)}</b>${t.unit ? ' — واحد ' + esc(t.unit) : ''} • تاریخ صدور: ${toFa(J.long(today()))}</div>
-    ${L.rows.length ? `<table><thead><tr><th>ردیف</th><th>تاریخ</th><th>شرح</th><th>بدهی (افزایش)</th><th>پرداخت (کاهش)</th><th>مانده</th></tr></thead>
-      <tbody>${rows}</tbody>
-      <tfoot><tr><td colspan="3">جمع</td><td class="debit">${money(L.totalDebit)}</td><td class="credit">${money(L.totalCredit)}</td><td><b>${balText(L.balance)}</b></td></tr></tfoot></table>`
-      : '<p class="hint">هنوز موردی ثبت نشده است.</p>'}
-    <div class="total">${L.balance > 0 ? `مانده قابل پرداخت: ${money(L.balance)} تومان` : L.balance < 0 ? `پیش‌پرداخت (بستانکار): ${money(-L.balance)} تومان` : 'حساب تسویه است'}</div>`;
+    <div class="meta"><span>${t.role === 'owner' ? 'مالک' : 'مستاجر'}: <b>${esc(t.name)}</b>${t.unit ? ' — واحد ' + esc(t.unit) : ''}${esc('')}</span><span>تاریخ صدور: ${toFa(issue || J.long(today()))}${period}</span></div>
+    ${(R.rows.length || open) ? `<table><thead><tr><th>ردیف</th><th>تاریخ</th><th>شرح</th><th>بدهی (افزایش)</th><th>پرداخت (کاهش)</th><th>مانده</th></tr></thead>
+      <tbody>${open}${body}</tbody>
+      <tfoot><tr class="tot"><td colspan="3">جمع</td><td class="debit">${money(R.debit)}</td><td class="credit">${money(R.credit)}</td><td><b>${balText(R.closing)}</b></td></tr></tfoot></table>`
+      : '<p class="hint">در این بازه موردی ثبت نشده است.</p>'}
+    <div class="total final">${R.closing > 0 ? `مانده قابل پرداخت: ${money(R.closing)} تومان` : R.closing < 0 ? `پیش‌پرداخت (بستانکار): ${money(-R.closing)} تومان` : 'حساب تسویه است'}</div>`;
 }
+const stmtOpts = () => ({ from: S.lf.from, to: S.lf.to, issue: S.lf.issue });
 function statementModal(id) {
   const t = tenantById(id);
-  const m = openModal('صورتحساب ' + esc(t.name), `<div class="stmt">${statementHtml(id)}</div>
+  const m = openModal('صورتحساب ' + esc(t.name), `<div class="stmt">${statementHtml(id, stmtOpts())}</div>
     <div class="form-actions"><button class="btn" id="stPrint">${icon('print')} چاپ / ذخیره PDF</button><button class="btn ghost" data-action="cancelForm">بازگشت</button></div>`, { wide: true });
   $('#stPrint', m).onclick = () => {
-    $('#print-area').innerHTML = `<div class="stmt">${statementHtml(id)}</div>`;
+    $('#print-area').innerHTML = `<div class="stmt">${statementHtml(id, stmtOpts())}</div>`;
     setTimeout(() => window.print(), 80);
   };
 }
@@ -882,6 +903,264 @@ function balancesReport() {
     <h2 style="margin:22px 0 0;font-size:16px">بستانکاران — پیش‌پرداخت (${toFa(cre.length)} نفر)</h2>${table(cre, -1)}`;
 }
 
+/* ---------- تقسیم قبض با درصد سهم ---------- */
+const utilParts = (type) => db.tenants.filter((t) => t.active && (!t.meters || t.meters[type] !== false)).sort((a, b) => unitKey(a) - unitKey(b));
+const pctStr = (p) => String(Math.round(p * 100) / 100);
+const numIn = (v) => parseFloat(String(v).replace(/[۰-۹]/g, (d) => d.charCodeAt(0) - 1776).replace(/[٠-٩]/g, (d) => d.charCodeAt(0) - 1632).replace('٫', '.').replace(',', '.')) || 0;
+function utilPcts(type) {
+  const parts = utilParts(type);
+  const stored = (db.settings.pcts || {})[type] || {};
+  const eq = parts.length ? 100 / parts.length : 0;
+  const haveAll = parts.length && parts.every((t) => stored[t.id] != null);
+  const useStored = haveAll && Math.abs(parts.reduce((a, t) => a + stored[t.id], 0) - 100) < 0.05;
+  return parts.map((t) => ({ t, pct: useStored ? stored[t.id] : eq }));
+}
+function utilShares(total, list, round) {
+  const sum = list.reduce((a, x) => a + x.pct, 0);
+  if (!total || !sum) return list.map(() => 0);
+  const out = list.map((x) => { const v = total * x.pct / sum; return round ? Math.round(v / 1000) * 1000 : Math.round(v); });
+  const k = out.length - 1;
+  out[k] = total - out.slice(0, k).reduce((a, b) => a + b, 0);
+  return out;
+}
+function viewUtil() {
+  const [cy, cm] = J.parse(today());
+  if (!us.month) us.month = cm;
+  if (!us.year) us.year = cy;
+  if (!us.date) us.date = today();
+  const list = utilPcts(us.type);
+  const shares = utilShares(parseNum(us.total), list, us.round);
+  const rows = list.map((x, i) => `<tr><td><b>${esc(x.t.unit || '—')}</b></td><td>${esc(x.t.name)}</td>
+    <td><input type="text" class="uin" data-pct="${x.t.id}" value="${toFa(pctStr(x.pct))}"> ٪</td><td class="num"><b data-share="${x.t.id}">${money(shares[i])}</b></td></tr>`).join('');
+  const bills = db.bills.slice().sort((a, b) => J.diff(b.date, a.date)).map((b) => `<tr><td>${fd(b.date)}</td><td><b>${esc(b.title)}</b></td>
+    <td class="num">${money(b.total)}</td><td>${toFa(b.shares.length)} واحد</td><td><button class="icon-btn" title="حذف این قبض و سهم‌ها" data-action="delBill" data-id="${b.id}">${icon('trash')}</button></td></tr>`).join('');
+  return `<section class="card"><h2>تقسیم قبض ساختمان بین واحدها</h2>
+    <div class="row">
+      <label>نوع قبض<select data-st="us.type"><option value="water" ${us.type === 'water' ? 'selected' : ''}>آب</option><option value="electric" ${us.type === 'electric' ? 'selected' : ''}>برق</option><option value="gas" ${us.type === 'gas' ? 'selected' : ''}>گاز</option></select></label>
+      <label>ماه<select data-st="us.month" data-num="1">${J.months.map((n, i) => `<option value="${i + 1}" ${us.month === i + 1 ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+      <label>سال<input type="text" data-st="us.year" data-num="1" value="${toFa(us.year)}" style="direction:ltr;text-align:center;max-width:110px"></label>
+      <label>مبلغ کل قبض (تومان)<input type="text" class="money" id="uTotal" value="${parseNum(us.total) ? money(parseNum(us.total)) : ''}" inputmode="numeric" style="direction:ltr;text-align:center;font-weight:700"></label>
+      <label>تاریخ ثبت بدهی<div style="min-width:240px">${dateInput('udate', us.date)}</div></label></div>
+    <div class="table-wrap" style="margin-top:12px">${list.length ? `<table><thead><tr><th>واحد</th><th>نام</th><th>درصد سهم</th><th>سهم (تومان)</th></tr></thead><tbody>${rows}</tbody></table>`
+      : emptyBox('واحدی در این قبض شریک نیست', 'در مشخصات هر ساکن می‌توانید «شرکت در تقسیم قبض» را تیک بزنید.')}</div>
+    <p class="hint" id="uSum"></p>
+    <label class="check" style="margin:8px 0"><input type="checkbox" id="uRound" ${us.round ? 'checked' : ''}> گرد کردن سهم هر واحد به نزدیک‌ترین ۱٬۰۰۰ تومان (آخرین واحد باقی‌مانده را می‌گیرد)</label>
+    <p class="hint">چون کنتور جدا ندارید، سهم هر واحد درصدی است. درصدها برای آب، برق و گاز جدا ذخیره می‌شوند. جمع درصدها باید ۱۰۰ باشد. واحد خالی یا ساکنی که تیک آن قبض را ندارد در تقسیم نمی‌آید.</p>
+    <div class="toolbar"><button class="btn" data-action="utilOk" ${list.length ? '' : 'disabled'}>ثبت و افزودن به حساب واحدها</button><button class="btn ghost" data-action="utilEq">درصدها را مساوی کن</button></div></section>
+    <section class="card"><h2>قبض‌های تقسیم‌شده</h2>
+      <div class="table-wrap">${db.bills.length ? `<table><thead><tr><th>تاریخ</th><th>عنوان</th><th>مبلغ کل</th><th>تعداد</th><th></th></tr></thead><tbody>${bills}</tbody></table>` : emptyBox('هنوز قبضی تقسیم نشده', '')}</div></section>`;
+}
+function updateUtil() {
+  const inputs = [...document.querySelectorAll('[data-pct]')];
+  const list = inputs.map((i) => ({ id: i.dataset.pct, pct: numIn(i.value) }));
+  us.total = $('#uTotal') ? $('#uTotal').value : us.total;
+  us.round = $('#uRound') ? $('#uRound').checked : us.round;
+  const total = parseNum(us.total);
+  const shares = utilShares(total, list, us.round);
+  list.forEach((x, i) => { const el = document.querySelector(`[data-share="${x.id}"]`); if (el) el.textContent = money(shares[i]); });
+  const sum = list.reduce((a, x) => a + x.pct, 0), ssum = shares.reduce((a, b) => a + b, 0);
+  const ok = Math.abs(sum - 100) < 0.05;
+  const el = $('#uSum');
+  if (el) { el.innerHTML = `جمع درصدها: <b style="color:var(${ok ? '--ok' : '--danger'})">${toFa(ok ? '100' : pctStr(sum))}٪</b>${ok ? '' : ' — باید ۱۰۰ باشد'} • جمع سهم‌ها: <b>${money(ssum)}</b> از ${money(total)} تومان`; }
+}
+function utilOk() {
+  const total = parseNum($('#uTotal').value);
+  if (!total) return toast('مبلغ کل قبض را وارد کنید', 'err');
+  const date = readDate(document, 'udate');
+  if (!date) return toast('تاریخ معتبر نیست', 'err');
+  const list = [...document.querySelectorAll('[data-pct]')].map((i) => ({ id: i.dataset.pct, pct: numIn(i.value) }));
+  if (!list.length) return toast('واحدی برای تقسیم نیست', 'err');
+  if (Math.abs(list.reduce((a, x) => a + x.pct, 0) - 100) >= 0.05) return toast('جمع درصدها باید ۱۰۰ باشد', 'err');
+  const type = us.type, round = $('#uRound').checked;
+  const shares = utilShares(total, list, round);
+  const title = `${TYPES[type]} ${J.months[us.month - 1]} ${toFa(us.year)}`;
+  const bill = { id: uid(), type, title, total, date, shares: [] };
+  list.forEach((x, i) => {
+    if (shares[i] <= 0) return;
+    const e = { id: uid(), tenantId: x.id, type, title, amount: shares[i], due: date, paid: false, paidDate: '', paidAmount: 0, note: `سهم ${toFa(pctStr(x.pct))}٪ از قبض ${money(total)} تومان`, period: '', billId: bill.id };
+    db.entries.push(e); applyCredit(x.id);
+    bill.shares.push({ tenantId: x.id, pct: x.pct, amount: shares[i], entryId: e.id });
+  });
+  db.bills.push(bill);
+  db.settings.pcts[type] = Object.fromEntries(list.map((x) => [x.id, x.pct]));
+  us.total = ''; us.date = date;
+  save(); toast(`قبض بین ${toFa(bill.shares.length)} واحد تقسیم شد`); render();
+}
+
+/* ---------- گزارش واریزی‌ها ---------- */
+function payRows() {
+  const rows = [];
+  db.payments.forEach((p) => rows.push({ date: p.date, tenantId: p.tenantId, method: p.method || '', note: p.note || '', amount: p.amount, xfer: !!p.xfer }));
+  db.entries.forEach((e) => {
+    if (!e.paid) return;
+    const direct = e.amount - (e.paidAmount || 0);
+    if (direct > 0) rows.push({ date: e.paidDate || e.due, tenantId: e.tenantId, method: '', note: 'دریافت: ' + e.title, amount: direct, xfer: false });
+  });
+  return rows.sort((a, b) => J.diff(a.date, b.date));
+}
+function filteredPays() {
+  const f = S.pf;
+  return payRows().filter((r) => (!f.from || J.diff(f.from, r.date) >= 0) && (!f.to || J.diff(r.date, f.to) >= 0)
+    && (f.tenant === 'all' || r.tenantId === f.tenant)
+    && (f.method === 'all' || (f.method === 'none' ? !r.method : r.method === f.method))
+    && (f.xfer || !r.xfer));
+}
+function paysTable(rows, link) {
+  const total = rows.reduce((a, r) => a + r.amount, 0);
+  const body = rows.map((r) => { const t = tenantById(r.tenantId);
+    return `<tr><td>${fd(r.date)}</td><td>${esc(t?.unit || '—')}</td><td>${link && t ? `<a class="lnk" data-action="viewTenant" data-id="${t.id}">${esc(t.name)}</a>` : esc(t?.name || 'حذف‌شده')}</td>
+      <td>${esc(r.method || '—')}</td><td class="wrap">${esc(r.note || '—')}</td><td class="num"><b>${money(r.amount)}</b></td></tr>`; }).join('');
+  return rows.length ? `<table><thead><tr><th>تاریخ</th><th>واحد</th><th>نام</th><th>روش</th><th>شرح</th><th>مبلغ (تومان)</th></tr></thead><tbody>${body}</tbody>
+    <tfoot><tr class="tot"><td colspan="5">جمع</td><td class="num"><b>${money(total)}</b></td></tr></tfoot></table>` : '<p class="hint">در این بازه واریزی‌ای نیست.</p>';
+}
+function viewPays() {
+  const f = S.pf, rows = filteredPays();
+  const methods = [...new Set(['نقد', 'کارت', 'حواله', 'چک', ...db.payments.map((p) => p.method).filter(Boolean)])];
+  const total = rows.reduce((a, r) => a + r.amount, 0);
+  return `<section class="card">${rangeBar('pf', f)}
+    <div class="row" style="margin-bottom:12px">
+      <label>ساکن<select data-st="pf.tenant"><option value="all">همه</option>${db.tenants.slice().sort((a, b) => unitKey(a) - unitKey(b)).map((t) => `<option value="${t.id}" ${f.tenant === t.id ? 'selected' : ''}>${esc(t.unit ? t.unit + ' — ' : '')}${esc(t.name)}</option>`).join('')}</select></label>
+      <label>روش پرداخت<select data-st="pf.method"><option value="all">همه</option>${methods.map((m) => `<option ${f.method === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}<option value="none" ${f.method === 'none' ? 'selected' : ''}>نامشخص</option></select></label>
+      <label class="check"><input type="checkbox" data-st="pf.xfer" ${f.xfer ? 'checked' : ''}> شامل انتقال بین واحدها</label>
+      <button class="btn" data-action="printPays">🖨️ چاپ گزارش واریزی‌ها</button></div>
+    <div class="stats"><div class="stat main"><b>${money(total)}</b><span>جمع واریزی‌ها (تومان)</span></div><div class="stat"><b>${toFa(rows.length)}</b><span>تعداد واریزی</span></div></div>
+    <div class="table-wrap">${paysTable(rows, true)}</div>
+    <p class="hint">فقط پرداخت‌های واقعی نمایش داده می‌شود. «انتقال بدهی» پول واریزی نیست و مگر تیک بزنید حساب نمی‌شود. روی نام ساکن بزنید تا صفحه‌ی حسابش باز شود.</p></section>`;
+}
+const rangeText = (o) => (o.from || o.to ? `بازه: ${o.from ? 'از ' + toFa(o.from) : ''} ${o.to ? 'تا ' + toFa(o.to) : ''}` : 'همه‌ی سابقه');
+function paysReportHtml() {
+  return `<h1>گزارش واریزی‌ها ${esc(db.settings.owner || '')}</h1><div class="meta"><span>${rangeText(S.pf)}</span><span>تاریخ صدور: ${toFa(J.long(today()))}</span></div>${paysTable(filteredPays(), false)}`;
+}
+
+/* ---------- گزارش بازه‌ی تاریخ ---------- */
+function reportRows() {
+  const f = S.rf;
+  return db.tenants.map((t) => ({ t, R: rangeOf(ledgerOf(t.id), f.from, f.to) }))
+    .filter((x) => x.R.rows.length || x.R.opening || x.R.closing)
+    .filter((x) => !f.onlyDebt || x.R.closing > 0)
+    .sort((a, b) => unitKey(a.t) - unitKey(b.t));
+}
+function reportTable(rows, link) {
+  const sum = (k) => rows.reduce((a, x) => a + x.R[k], 0);
+  const body = rows.map(({ t, R }) => `<tr><td>${esc(t.unit || '—')}</td><td>${link ? `<a class="lnk" data-action="viewTenant" data-id="${t.id}">${esc(t.name)}</a>` : esc(t.name)}</td>
+    <td>${R.opening ? balText(R.opening) : '—'}</td><td class="debit">${R.debit ? money(R.debit) : ''}</td><td class="credit">${R.credit ? money(R.credit) : ''}</td><td><b>${balText(R.closing)}</b></td></tr>`).join('');
+  return rows.length ? `<table><thead><tr><th>واحد</th><th>ساکن</th><th>مانده اول دوره</th><th>بدهی دوره</th><th>پرداخت دوره</th><th>مانده پایان دوره</th></tr></thead><tbody>${body}</tbody>
+    <tfoot><tr class="tot"><td colspan="2">جمع</td><td>${sum('opening') ? balText(sum('opening')) : '—'}</td><td class="debit">${money(sum('debit'))}</td><td class="credit">${money(sum('credit'))}</td><td><b>${balText(sum('closing'))}</b></td></tr></tfoot></table>` : '<p class="hint">موردی در این بازه نیست.</p>';
+}
+function viewReport() {
+  return `<section class="card">${rangeBar('rf', S.rf)}
+    <div class="row" style="margin-bottom:12px"><label class="check"><input type="checkbox" data-st="rf.onlyDebt" ${S.rf.onlyDebt ? 'checked' : ''}> فقط ساکنین بدهکار (مانده پایان دوره)</label>
+      <button class="btn" data-action="printReport">🖨️ چاپ گزارش</button></div>
+    <div class="table-wrap ledger">${reportTable(reportRows(), true)}</div>
+    <p class="hint">مانده اول دوره = جمع بدهی‌ها منهای پرداخت‌های قبل از تاریخ «از». اگر «از» خالی باشد از اولین ثبت و اگر «تا» خالی باشد تا امروز حساب می‌شود.</p></section>`;
+}
+function reportHtml() {
+  return `<h1>گزارش بازه‌ی تاریخ ${esc(db.settings.owner || '')}</h1><div class="meta"><span>${rangeText(S.rf)}${S.rf.onlyDebt ? ' • فقط بدهکارها' : ''}</span><span>تاریخ صدور: ${toFa(J.long(today()))}</span></div>${reportTable(reportRows(), false)}`;
+}
+
+/* ---------- چاپ صورتحساب همه‌ی واحدها ---------- */
+function printAllForm() {
+  const m = openModal('چاپ صورتحساب همه‌ی واحدها', `<form id="f"><div class="form-grid">
+    <div class="field"><label>از تاریخ (خالی = از ابتدا)</label><input type="text" name="from" placeholder="۱۴۰۵/۰۹/۰۱" style="direction:ltr;text-align:center"></div>
+    <div class="field"><label>تا تاریخ (خالی = تا امروز)</label><input type="text" name="to" placeholder="۱۴۰۵/۰۹/۳۰" style="direction:ltr;text-align:center"></div>
+    <div class="field"><label>تاریخ صدور روی برگه (خالی = امروز)</label><input type="text" name="issue" placeholder="۱۴۰۵/۰۹/۳۰" style="direction:ltr;text-align:center"></div>
+    <div class="field"><label>&nbsp;</label><label class="check"><input type="checkbox" name="only"> فقط بدهکارها</label></div></div>
+    <p class="hint">برای هر واحد یک برگه‌ی جدا چاپ می‌شود.</p>
+    <div class="form-actions"><button class="btn" type="submit">چاپ</button><button class="btn ghost" type="button" data-action="cancelForm">انصراف</button></div></form>`);
+  $('#f', m).addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const from = normDay(f.from.value), to = normDay(f.to.value), issue = normDay(f.issue.value);
+    if (from === null || to === null || issue === null) return toast('تاریخ معتبر نیست. نمونه: ۱۴۰۵/۰۹/۰۱', 'err');
+    const pages = db.tenants.slice().sort((a, b) => unitKey(a) - unitKey(b)).filter((t) => {
+      const R = rangeOf(ledgerOf(t.id), from, to);
+      return (R.rows.length || R.opening) && (!f.only.checked || R.closing > 0);
+    }).map((t) => `<div class="stmt stmt-page">${statementHtml(t.id, { from, to, issue })}</div>`);
+    if (!pages.length) return toast('موردی برای چاپ نیست', 'err');
+    closeModal();
+    $('#print-area').innerHTML = pages.join('');
+    setTimeout(() => window.print(), 80);
+  });
+}
+
+/* ---------- انتقال بدهی ---------- */
+function xferForm(id) {
+  const from = tenantById(id);
+  const others = db.tenants.filter((t) => t.id !== id);
+  const bal = balanceOf(id);
+  if (!others.length) return toast('واحد دیگری ثبت نشده است', 'err');
+  if (bal <= 0) return toast('این ساکن بدهی‌ای ندارد که منتقل شود', 'err');
+  const m = openModal('انتقال بدهی به واحد دیگر', `<p class="hint">از: <b>${esc(from.name)}</b>${from.unit ? ' (واحد ' + esc(from.unit) + ')' : ''} — مانده بدهی ${money(bal)} تومان</p><form id="f"><div class="form-grid">
+    <div class="field full"><label>انتقال به واحد *</label><select name="to">${others.slice().sort((a, b) => unitKey(a) - unitKey(b)).map((t) => `<option value="${t.id}">${esc(t.unit ? 'واحد ' + t.unit + ' — ' : '')}${esc(t.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>مبلغ (تومان) *</label><input type="text" class="money" name="amount" value="${money(bal)}" inputmode="numeric" required></div>
+    <div class="field"><label>تاریخ *</label>${dateInput('date', today())}</div>
+    <div class="field full"><label>توضیح بیشتر (اختیاری)</label><input type="text" name="note"></div></div>
+    <p class="hint">در حساب این ساکن یک «انتقال (پرداخت)» و در حساب واحد مقصد یک «بدهی» ثبت می‌شود و در شرح هر دو نوشته می‌شود از کجا به کجا.</p>
+    <div class="form-actions"><button class="btn" type="submit">انتقال</button><button class="btn ghost" type="button" data-action="cancelForm">انصراف</button></div></form>`);
+  $('#f', m).addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const to = tenantById(f.to.value), amount = parseNum(f.amount.value), date = readDate(f, 'date');
+    if (!amount) return toast('مبلغ را وارد کنید', 'err');
+    if (!date) return toast('تاریخ معتبر نیست', 'err');
+    if (amount > balanceOf(id)) return toast('مبلغ بیشتر از مانده‌ی بدهی است', 'err');
+    const extra = f.note.value.trim() ? ' — ' + f.note.value.trim() : '';
+    const lbl = (t) => `${t.name}${t.unit ? ' (واحد ' + t.unit + ')' : ''}`;
+    applyPayment(id, amount, date, `انتقال بدهی به ${lbl(to)}${extra}`);
+    const p = db.payments[db.payments.length - 1];
+    p.xfer = true; p.method = 'انتقال';
+    const e = { id: uid(), tenantId: to.id, type: 'other', title: `انتقال بدهی از ${lbl(from)}`, amount, due: date, paid: false, paidDate: '', paidAmount: 0, note: extra.slice(3), period: '', xferFrom: p.id };
+    db.entries.push(e); p.xferTo = e.id;
+    applyCredit(to.id);
+    save(); closeModal(); toast('بدهی منتقل شد'); refresh();
+  });
+}
+
+/* ---------- پیامک ---------- */
+const SMS_DEFAULT = 'سلام {نام} عزیز، مانده بدهی شما تا تاریخ {تاریخ} مبلغ {مبلغ} تومان است. لطفاً در اولین فرصت پرداخت فرمایید.';
+function smsFill(tpl, t, bal) {
+  const map = { 'نام': t.name, 'واحد': t.unit || '', 'مبلغ': money(Math.max(0, bal)), 'تاریخ': toFa(J.long(today())) };
+  return tpl.replace(/\{(نام|واحد|مبلغ|تاریخ)\}/g, (_, k) => map[k]);
+}
+function buildSmsPage(items, tpl) {
+  const cards = items.map(({ t, bal, phone }) => { const msg = smsFill(tpl, t, bal);
+    return `<div class="c"><div class="n">${esc(t.name)}${t.unit ? ' <small>(واحد ' + esc(t.unit) + ')</small>' : ''} <span class="p">${esc(phone)}</span></div>
+      <div class="m">${esc(msg)}</div><div class="b"><a href="sms:${esc(phone)}?&body=${encodeURIComponent(msg)}">ارسال پیامک</a><button data-m="${esc(msg)}" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.dataset.m);this.textContent='کپی شد ✓'">کپی متن</button></div></div>`; }).join('');
+  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>پیامک ساکنین</title>
+<style>body{font-family:Tahoma,sans-serif;background:#f3f5f8;margin:0;padding:14px;color:#1b2633}h1{font-size:18px}.c{background:#fff;border:1px solid #e2e8ef;border-radius:12px;padding:12px;margin-bottom:10px}.n{font-weight:700}.n small{font-weight:400;color:#68788a}.p{float:left;color:#68788a;direction:ltr}.m{margin:8px 0;white-space:pre-wrap;line-height:1.8}.b{display:flex;gap:8px}.b a,.b button{flex:1;text-align:center;padding:10px;border-radius:8px;border:1px solid #1f6feb;background:#1f6feb;color:#fff;text-decoration:none;font:inherit}.b button{background:#fff;color:#1f6feb}</style></head><body>
+<h1>پیامک ساکنین (${toFa(items.length)} نفر) — ${toFa(J.long(today()))}</h1>${cards}</body></html>`;
+}
+function smsModal() {
+  const people = db.tenants.filter((t) => t.active).sort((a, b) => unitKey(a) - unitKey(b)).map((t) => ({ t, bal: ledgerOf(t.id).balance, phone: digits(t.phone) }));
+  if (!people.length) return toast('ساکنی ثبت نشده است', 'err');
+  const m = openModal('پیامک به ساکنین', `
+    <div class="field"><label>متن پیام (قابل تغییر؛ ذخیره می‌شود)</label><textarea id="smsTpl" rows="4">${esc(db.settings.smsTpl || SMS_DEFAULT)}</textarea>
+      <div class="hint">این کلمه‌ها برای هر نفر خودکار پر می‌شوند: {نام} {واحد} {مبلغ} {تاریخ}</div></div>
+    <div class="toolbar"><button class="btn sm ghost" data-sel="debt">فقط بدهکارها</button><button class="btn sm ghost" data-sel="all">همه</button><button class="btn sm ghost" data-sel="none">هیچ‌کس</button></div>
+    <div class="split-list" style="max-height:230px">${people.map((x, i) => `<label class="split-row"><input type="checkbox" class="sp" data-i="${i}" ${x.phone && x.bal > 0 ? 'checked' : ''} ${x.phone ? '' : 'disabled'}>
+      <span>${esc(x.t.unit ? 'واحد ' + x.t.unit + ' — ' : '')}${esc(x.t.name)} ${x.phone ? '' : '<small class="hint">(بدون شماره)</small>'}</span><b class="share">${x.bal > 0 ? money(x.bal) : ''}</b></label>`).join('')}</div>
+    <div id="smsPrev" class="sms-prev"></div>
+    <p class="hint">فایل ساخته‌شده را با تلگرام یا واتساپ برای خودتان بفرستید و روی گوشی باز کنید؛ کنار هر نفر دکمه‌ی «ارسال پیامک» است که پیام آماده را در برنامه‌ی پیامک گوشی باز می‌کند.</p>
+    <div class="form-actions"><button class="btn" id="smsMake">ساخت فایل برای گوشی</button><button class="btn ghost" data-action="cancelForm">بستن</button></div>`, { wide: true });
+  const picked = () => [...m.querySelectorAll('.sp:checked')].map((c) => people[+c.dataset.i]);
+  const refresh2 = () => { const it = picked(); $('#smsPrev', m).textContent = it.length ? 'نمونه: ' + smsFill($('#smsTpl', m).value || SMS_DEFAULT, it[0].t, it[0].bal) + `  (${toFa(it.length)} نفر انتخاب شده)` : 'کسی انتخاب نشده است.'; };
+  $('#smsTpl', m).addEventListener('input', () => { db.settings.smsTpl = $('#smsTpl', m).value; save(); refresh2(); });
+  m.addEventListener('change', (e) => { if (e.target.classList.contains('sp')) refresh2(); });
+  m.querySelectorAll('[data-sel]').forEach((b) => b.addEventListener('click', () => {
+    m.querySelectorAll('.sp').forEach((c) => { const x = people[+c.dataset.i]; c.checked = !c.disabled && (b.dataset.sel === 'all' || (b.dataset.sel === 'debt' && x.bal > 0)); });
+    refresh2();
+  }));
+  $('#smsMake', m).onclick = () => {
+    const it = picked(); if (!it.length) return toast('کسی انتخاب نشده است', 'err');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([buildSmsPage(it, $('#smsTpl', m).value || SMS_DEFAULT)], { type: 'text/html' }));
+    a.download = 'sms-' + today().replace(/\//g, '-') + '.html';
+    document.body.appendChild(a); a.click(); a.remove();
+    toast('فایل ساخته شد؛ آن را برای خودتان بفرستید و روی گوشی باز کنید');
+  };
+  refresh2();
+}
+
 /* ---------- یادآوری‌ها ---------- */
 function viewReminders() {
   const a = alerts();
@@ -906,7 +1185,7 @@ function viewReminders() {
         <div class="list">${mine.length ? mine.map((r) => {
     const d = J.diff(today(), r.date);
     return `<div class="list-item"><input type="checkbox" ${r.done ? 'checked' : ''} data-action="toggleRem" data-id="${r.id}" style="width:18px;height:18px;accent-color:var(--primary)">
-      <div class="li-main"><div class="li-title" style="${r.done ? 'text-decoration:line-through;opacity:.55' : ''}">${esc(r.title)}</div>
+      <div class="li-main"><div class="li-title" style="${r.done ? 'text-decoration:line-through;opacity:.55' : ''}">${r.tenantId && tenantById(r.tenantId) ? '<b>' + esc(tenantById(r.tenantId).name) + ':</b> ' : ''}${esc(r.title)}</div>
       <div class="li-sub">${fd(r.date)} • ${r.done ? 'انجام شد' : d < 0 ? toFa(-d) + ' روز گذشته' : d === 0 ? 'امروز' : toFa(d) + ' روز دیگر'}</div></div>
       <button class="icon-btn" data-action="delRem" data-id="${r.id}">${icon('trash')}</button></div>`;
   }).join('') : emptyBox('یادآوری ثبت نشده', 'برای کارهایی مثل تمدید قرارداد یا تعمیرات اضافه کنید.')}</div></div>
@@ -915,9 +1194,24 @@ function viewReminders() {
 }
 
 /* ---------- تنظیمات ---------- */
+function autoSaveCard() {
+  const A = window.api.autosave;
+  if (!A) return '';
+  const st = A.state();
+  let body;
+  if (!A.supported) body = `<p class="hint"><b>توجه:</b> این مرورگر ذخیره‌ی خودکار در فایل را ندارد. برنامه را با Edge یا Chrome باز کنید، یا گاهی «گرفتن فایل پشتیبان» را بزنید.</p>`;
+  else if (st.perm === 'granted') body = `<p class="hint" style="color:var(--ok)">✓ ذخیره‌ی خودکار روشن است. هر تغییر در فایل «${esc(st.name)}» هم نوشته می‌شود${st.last ? ' (آخرین نوشتن: ' + toFa(st.last) + ')' : ''}.</p>
+      <button class="btn ghost" data-action="autoEnable">تغییر فایل</button>`;
+  else if (st.name) body = `<p class="hint" style="color:#b45309">فایل ذخیره‌ی خودکار «${esc(st.name)}» قبلاً انتخاب شده، ولی بعد از باز کردن برنامه باید دوباره اجازه بدهید.</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn" data-action="autoResume">ادامه‌ی ذخیره‌ی خودکار</button><button class="btn ghost" data-action="autoEnable">تغییر فایل</button></div>`;
+  else body = `<p class="hint">اطلاعات برنامه داخل خود مرورگر ذخیره می‌شود و اگر اطلاعات مرورگر پاک شود از بین می‌رود. پیشنهاد می‌شود یک فایل انتخاب کنید (مثلاً در پوشه‌ی Documents) تا هر تغییر خودکار در آن هم نوشته شود.</p>
+      <button class="btn" data-action="autoEnable">انتخاب فایل ذخیره‌ی خودکار</button>`;
+  return `<div class="card mb"><h3>ذخیره‌ی خودکار در فایل (پیشنهادی)</h3>${body}</div>`;
+}
 function viewSettings() {
   const s = db.settings;
   return pageHead('تنظیمات و پشتیبان‌گیری', 'شخصی‌سازی برنامه و نگهداری از اطلاعات') + `
+  ${autoSaveCard()}
   <div class="grid g2">
     <div class="card"><h3>عمومی</h3>
       <div class="field"><label>نام ساختمان / مالک (روی پیام‌ها و صورتحساب می‌آید)</label><input type="text" id="setOwner" value="${esc(s.owner)}" placeholder="مثلاً: ساختمان آرمان"></div>
@@ -925,8 +1219,8 @@ function viewSettings() {
       <div class="field"><label>یادآوری سررسید از چند روز قبل</label><input type="number" id="setDays" min="0" max="30" value="${s.remindDays}"></div>
       <div class="switch-row"><div>اعلان ویندوز<small>روزی یک‌بار، هنگام باز بودن برنامه، موارد معوق و نزدیک را اعلام می‌کند.</small></div>
         <input type="checkbox" id="setNotify" ${s.notify ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--primary)"></div>
-      <div class="switch-row"><div>اجرای خودکار با روشن شدن ویندوز<small>برای اینکه اعلان‌ها را از دست ندهید.</small></div>
-        <input type="checkbox" id="setLogin" style="width:20px;height:20px;accent-color:var(--primary)"></div>
+      ${window.api.getLogin ? `<div class="switch-row"><div>اجرای خودکار با روشن شدن ویندوز<small>برای اینکه اعلان‌ها را از دست ندهید.</small></div>
+        <input type="checkbox" id="setLogin" style="width:20px;height:20px;accent-color:var(--primary)"></div>` : ''}
       <div style="margin-top:14px;display:flex;gap:10px"><button class="btn" data-action="saveSettings">ذخیره تنظیمات</button>
         <button class="btn ghost" data-action="testNotify">آزمایش اعلان</button></div></div>
     <div class="card"><h3>پشتیبان‌گیری</h3>
@@ -941,31 +1235,68 @@ function viewSettings() {
 /* ---------- رویدادها ---------- */
 const actions = {
   nav: (d) => go(d.view),
-  closeModal: () => { detailId = null; closeModal(); },
-  cancelForm: () => { closeModal(); if (detailId) tenantDetail(detailId); },
+  closeModal: () => closeModal(),
+  cancelForm: () => closeModal(),
   addTenant: () => tenantForm(null),
   editTenant: (d) => tenantForm(d.id),
   viewTenant: (d) => tenantDetail(d.id),
+  split: () => go('util'),
   delTenant: (d) => {
     const t = tenantById(d.id);
     confirmBox(`مستاجر «${esc(t.name)}» و تمام ردیف‌های مالی او حذف شود؟ این کار قابل بازگشت نیست.`, () => {
       db.tenants = db.tenants.filter((x) => x.id !== d.id);
       db.entries = db.entries.filter((e) => e.tenantId !== d.id);
       db.payments = db.payments.filter((p) => p.tenantId !== d.id);
-      detailId = null; save(); toast('حذف شد'); render();
+      detailId = null; view = 'tenants'; save(); toast('حذف شد'); render();
     });
   },
   addEntry: (d) => txnForm('debt', d.tenant),
   addPayment: (d) => txnForm('payment', d.tenant),
-  split: () => splitForm(),
-  delPayment: (d) => confirmBox('این پرداخت حذف شود؟ بدهی‌هایی که با آن تسویه شده بودند دوباره باز می‌شوند.', () => { revertPayment(d.id); save(); toast('حذف شد'); refresh(); }),
+  delPayment0: (d) => confirmBox('این پرداخت حذف شود؟ بدهی‌هایی که با آن تسویه شده بودند دوباره باز می‌شوند.', () => { revertPayment(d.id); save(); toast('حذف شد'); refresh(); }),
   editEntry: (d) => entryForm(d.id),
-  delEntry: (d) => confirmBox('این مورد حذف شود؟', () => {
+  delPayment: (d) => {
+    const p = db.payments.find((x) => x.id === d.id);
+    if (p && p.xfer) {
+      return confirmBox('این انتقال بدهی حذف شود؟ بدهی ثبت‌شده در واحد مقصد هم برداشته می‌شود و بدهی‌های این واحد دوباره باز می‌شوند.', () => {
+        const e = db.entries.find((x) => x.id === p.xferTo);
+        if (e && (e.paidAmount || 0) > 0) return toast('بدهی واحد مقصد (یا بخشی از آن) پرداخت شده؛ اول آن پرداخت‌ها را حذف کنید', 'err');
+        revertPayment(p.id);
+        if (e) db.entries = db.entries.filter((x) => x.id !== e.id);
+        save(); toast('حذف شد'); refresh();
+      });
+    }
+    actions.delPayment0(d);
+  },
+  delEntry: (d) => {
+    const e0 = db.entries.find((x) => x.id === d.id);
+    if (e0 && e0.xferFrom && db.payments.some((p) => p.id === e0.xferFrom)) return actions.delPayment({ id: e0.xferFrom });
+    actions.delEntry0(d);
+  },
+  delEntry0: (d) => confirmBox('این مورد حذف شود؟', () => {
     db.entries = db.entries.filter((e) => e.id !== d.id); save(); toast('حذف شد'); refresh();
   }),
   pay: (d) => { const e = db.entries.find((x) => x.id === d.id); e.paid = true; e.paidDate = today(); save(); toast('دریافت ثبت شد ✓'); refresh(); },
   unpay: (d) => { const e = db.entries.find((x) => x.id === d.id); e.paid = false; e.paidDate = ''; e.paidAmount = 0; save(); refresh(); },
   generate: () => generateForm(),
+  range: (d) => { setRange(ST[d.st], d.r); render(); },
+  xfer: (d) => xferForm(d.id),
+  sms: () => smsModal(),
+  printAll: () => printAllForm(),
+  printPays: () => printModal('گزارش واریزی‌ها', paysReportHtml()),
+  printReport: () => printModal('گزارش بازه‌ی تاریخ', reportHtml()),
+  utilOk: () => utilOk(),
+  utilEq: () => { const n = document.querySelectorAll('[data-pct]').length; document.querySelectorAll('[data-pct]').forEach((i) => { i.value = toFa(pctStr(100 / n)); }); updateUtil(); },
+  delBill: (d) => {
+    const b = db.bills.find((x) => x.id === d.id);
+    if (!b) return;
+    confirmBox(`قبض «${esc(b.title)}» و سهم همه‌ی واحدها از حساب‌ها حذف شود؟`, () => {
+      const es = db.entries.filter((e) => e.billId === b.id);
+      if (es.some((e) => (e.paidAmount || 0) > 0)) return toast('بخشی از این سهم‌ها پرداخت شده؛ اول آن پرداخت‌ها را حذف کنید', 'err');
+      db.entries = db.entries.filter((e) => e.billId !== b.id);
+      db.bills = db.bills.filter((x) => x.id !== b.id);
+      save(); toast('حذف شد'); render();
+    });
+  },
   remind: (d) => remindModal(d.id),
   print: (d) => statementModal(d.id),
   printResidents: () => printModal('لیست ساکنین', residentsReport()),
@@ -977,10 +1308,12 @@ const actions = {
     db.settings.charge = parseNum($('#setCharge').value);
     db.settings.remindDays = Math.min(30, Math.max(0, parseInt($('#setDays').value, 10) || 0));
     db.settings.notify = $('#setNotify').checked;
-    window.api.setLogin($('#setLogin').checked).catch(() => {});
+    if (window.api.setLogin && $('#setLogin')) window.api.setLogin($('#setLogin').checked).catch(() => {});
     save(); toast('تنظیمات ذخیره شد'); render();
   },
-  testNotify: () => checkNotifications(true),
+  testNotify: () => { try { if (window.Notification && Notification.permission === 'default') Notification.requestPermission().then(() => checkNotifications(true)); else checkNotifications(true); } catch (e) { checkNotifications(true); } },
+  autoEnable: async () => { await window.api.autosave.enable(); render(); },
+  autoResume: async () => { await window.api.autosave.resume(); render(); },
   exportBackup: async () => { if (await window.api.exportBackup(db)) toast('فایل پشتیبان ذخیره شد'); },
   importBackup: async () => {
     const d = await window.api.importBackup();
@@ -1007,12 +1340,30 @@ document.addEventListener('change', (e) => {
   const el = e.target;
   if (el.type === 'checkbox' && el.dataset.action) actions[el.dataset.action]?.(el.dataset, el);
   if (el.dataset.filter) { filters[el.dataset.filter] = el.value; render(); }
+  if (el.dataset.st) setSt(el);
+  if (el.id === 'uRound') updateUtil();
 });
+function setSt(el) {
+  const [k, f] = el.dataset.st.split('.');
+  const o = ST[k];
+  if (!o) return;
+  let v = el.type === 'checkbox' ? el.checked : el.value;
+  if (el.dataset.kind === 'day') {
+    const n = normDay(v);
+    if (n === null) { toast('تاریخ معتبر نیست. نمونه: ۱۴۰۵/۰۹/۰۱', 'err'); render(); return; }
+    v = n;
+  }
+  if (el.dataset.num) v = parseInt(digits(v), 10) || 0;
+  if (k === 'us') { const d = readDate(document, 'udate', false); if (d) us.date = d; if ($('#uTotal')) us.total = $('#uTotal').value; }
+  o[f] = v;
+  render();
+}
 document.addEventListener('input', (e) => {
   const el = e.target;
   if (el.classList.contains('money')) { const n = parseNum(el.value); el.value = n ? money(n) : ''; }
   if (el.id === 'tenantSearch') { tenantQuery = el.value; renderKeepFocus('tenantSearch'); }
   if (el.id === 'entryQ') { filters.q = el.value; renderKeepFocus('entryQ'); }
+  if (el.id === 'uTotal' || el.dataset.pct) updateUtil();
 });
 document.addEventListener('submit', (e) => {
   if (e.target.id === 'remForm') {
@@ -1023,8 +1374,16 @@ document.addEventListener('submit', (e) => {
     db.reminders.push({ id: uid(), title: f.elements['title'].value.trim(), date, done: false });
     save(); toast('افزوده شد'); render();
   }
+  if (e.target.id === 'tRemForm') {
+    e.preventDefault();
+    const f = e.target;
+    const date = readDate(f, 'date');
+    if (!date) return toast('تاریخ معتبر نیست', 'err');
+    db.reminders.push({ id: uid(), tenantId: detailId, title: f.elements['title'].value.trim(), date, done: false });
+    save(); toast('افزوده شد'); render();
+  }
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { detailId = null; closeModal(); } });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
 
 function renderKeepFocus(id) {
   render();
